@@ -1,9 +1,10 @@
-use kaffy_kafka::{Payload, ResetTarget};
+use kaffy_kafka::{ConnectStep, ConnectorAction, Payload, ResetTarget};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
 
+use super::connect::state_chip;
 use super::groups::thousands;
 use super::kit;
 use crate::dialog::{Confirm, Dialog};
@@ -409,6 +410,104 @@ pub fn render(frame: &mut Frame, state: &AppState) {
                 confirm_line(confirm, "apply"),
             )
         }
+        Dialog::ConnectorPlan { plan, confirm } => {
+            let connector = &plan.connector;
+            let name = &connector.name;
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(format!("{:<11}", "Now"), theme::label()),
+                    state_chip(&connector.state),
+                    Span::styled(
+                        format!(
+                            "  {} task(s), {} running, {} failed",
+                            connector.tasks.len(),
+                            connector.tasks_in(&kaffy_kafka::ConnectState::Running),
+                            connector.tasks_in(&kaffy_kafka::ConnectState::Failed)
+                        ),
+                        theme::dim(),
+                    ),
+                ]),
+                Line::raw(""),
+            ];
+            // Every request in full: the preview is what will be sent.
+            let calls: Vec<(String, Option<&kaffy_kafka::ConnectState>)> = plan
+                .steps
+                .iter()
+                .take(MAX_ROWS)
+                .map(|step| match step {
+                    ConnectStep::Pause => (format!("PUT  /connectors/{name}/pause"), None),
+                    ConnectStep::Resume => (format!("PUT  /connectors/{name}/resume"), None),
+                    ConnectStep::RestartConnector => (
+                        format!("POST /connectors/{name}/restart"),
+                        Some(&connector.state),
+                    ),
+                    ConnectStep::RestartTask(id) => (
+                        format!("POST /connectors/{name}/tasks/{id}/restart"),
+                        connector
+                            .tasks
+                            .iter()
+                            .find(|t| t.id == *id)
+                            .map(|t| &t.state),
+                    ),
+                })
+                .collect();
+            let width = calls
+                .iter()
+                .map(|(c, _)| c.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(7);
+            if !calls.is_empty() {
+                lines.push(Line::styled(
+                    format!("{:<width$}  {}", "Request", "State now"),
+                    theme::header_row(),
+                ));
+            }
+            for (call, state) in calls {
+                let mut spans = vec![Span::raw(format!("{call:<width$}  "))];
+                spans.extend(state.map(state_chip));
+                lines.push(Line::from(spans));
+            }
+            if plan.steps.len() > MAX_ROWS {
+                lines.push(Line::styled(
+                    format!("… and {} more", plan.steps.len() - MAX_ROWS),
+                    theme::dim(),
+                ));
+            }
+            if !plan.steps.is_empty() {
+                lines.push(Line::raw(""));
+                let effect = match plan.action {
+                    ConnectorAction::Pause => match connector.group() {
+                        Some(group) => format!(
+                            "The connector and its tasks stop until resumed; {group} falls behind meanwhile."
+                        ),
+                        None => "The connector and its tasks stop producing until resumed.".to_owned(),
+                    },
+                    ConnectorAction::Resume => {
+                        "The connector and its tasks carry on from where they stopped.".to_owned()
+                    }
+                    ConnectorAction::Restart { .. } | ConnectorAction::RestartTask(_) => {
+                        "Restarted tasks continue from their committed offsets; one that hits the same error fails again."
+                            .to_owned()
+                    }
+                };
+                lines.push(Line::styled(effect, theme::warning()));
+            }
+            let (title, verb) = match plan.action {
+                ConnectorAction::Pause => (format!("Pause {name}"), "pause"),
+                ConnectorAction::Resume => (format!("Resume {name}"), "resume"),
+                ConnectorAction::Restart { only_failed: true } => {
+                    (format!("Restart what failed in {name}"), "restart")
+                }
+                ConnectorAction::Restart { only_failed: false } => {
+                    (format!("Restart {name}"), "restart")
+                }
+                ConnectorAction::RestartTask(id) => {
+                    (format!("Restart task {id} of {name}"), "restart")
+                }
+            };
+            (title, lines, confirm_line(confirm, verb))
+        }
         Dialog::ReplayProgress { plan, progress } => {
             let status = match (&progress.error, progress.done) {
                 (Some(e), _) => Line::styled(format!("Stopped: {e}"), theme::error()),
@@ -546,7 +645,8 @@ fn tone(dialog: &Dialog) -> Tone {
         Dialog::ResetPlan { .. }
         | Dialog::ReplayPlan { .. }
         | Dialog::ConfigChange { .. }
-        | Dialog::RegisterSchema { .. } => Tone::Caution,
+        | Dialog::RegisterSchema { .. }
+        | Dialog::ConnectorPlan { .. } => Tone::Caution,
         _ => Tone::Neutral,
     }
 }

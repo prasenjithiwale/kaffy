@@ -146,6 +146,16 @@ async fn main() {
     settle(&mut worker, &mut state, 300).await;
     screens.push(("brokers", draw(&mut state)));
 
+    act(&mut worker, &mut state, &[Action::ShowConnect]).await;
+    settle(&mut worker, &mut state, 300).await;
+    screens.push(("connect", draw(&mut state)));
+
+    // The S3 sink, with its failed task selected.
+    act(&mut worker, &mut state, &[Action::Bottom, Action::Open]).await;
+    settle(&mut worker, &mut state, 300).await;
+    act(&mut worker, &mut state, &[Action::Bottom]).await;
+    screens.push(("connector", draw(&mut state)));
+
     act(
         &mut worker,
         &mut state,

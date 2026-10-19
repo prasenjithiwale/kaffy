@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use kaffy_config::NameFilter;
 use kaffy_kafka::{
-    Command, ConfigEntry, ConfigSource, Event, NewTopic, Operation, ProduceRequest, Record,
-    RecordFilter, ReplayEnd, ResetTarget, StartAt, TopicInfo,
+    Command, ConfigEntry, ConfigSource, ConnectState, ConnectorAction, Event, NewTopic, Operation,
+    ProduceRequest, Record, RecordFilter, ReplayEnd, ResetTarget, StartAt, TopicInfo,
 };
 use kaffy_schema::Rendered;
 use ratatui::widgets::TableState;
 
 use crate::brokers::BrokersView;
+use crate::connect::{ConnectView, ConnectorView};
 use crate::dialog::{ChoicePurpose, Confirm, Dialog};
 use crate::export::{self, ExportFormat};
 use crate::filter::{Filter, Subject};
@@ -48,6 +49,8 @@ pub enum Screen {
     Schemas,
     SchemaDetail,
     Brokers,
+    Connectors,
+    ConnectorDetail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +222,15 @@ pub enum Action {
     /// Edit the latest schema and register the result as a new version.
     EditSchema,
     NewSubject,
+    ShowConnect,
+    PauseConnector,
+    ResumeConnector,
+    /// Restart the connector and its tasks, or only the failed ones.
+    RestartConnector,
+    /// Restart the selected task.
+    RestartTask,
+    /// Open the consumer group of the sink connector.
+    ConnectorGroup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,6 +500,8 @@ pub struct AppState {
     pub schemas: SchemasView,
     pub subject: Option<SubjectView>,
     pub brokers: BrokersView,
+    pub connect: ConnectView,
+    pub connector: Option<ConnectorView>,
     pub keymap: Keymap,
     pub palette: Option<Palette>,
     pub dialog: Option<Dialog>,
@@ -521,6 +535,8 @@ impl AppState {
             schemas: SchemasView::default(),
             subject: None,
             brokers: BrokersView::default(),
+            connect: ConnectView::default(),
+            connector: None,
             keymap: Keymap::default(),
             palette: None,
             dialog: None,
@@ -685,8 +701,67 @@ impl AppState {
                     }
                 }
             }
+            Event::Connectors(cluster) => {
+                self.connect.refresh.answered();
+                self.connect.error = None;
+                self.connect.cluster = Some(cluster);
+                self.connect.clamp_selection();
+            }
+            Event::ConnectorDetail(connector) => {
+                if let Some(view) = self.connector.as_mut().filter(|v| v.name == connector.name) {
+                    view.refresh.answered();
+                    let len = connector.tasks.len();
+                    let selected = view.table.selected().unwrap_or(0);
+                    view.table.select(Some(selected.min(len.saturating_sub(1))));
+                    view.connector = Some(connector);
+                }
+            }
+            Event::ConnectorPlan(plan) => {
+                if self.pending(Operation::PlanConnectorAction) {
+                    let mut confirm = Confirm::new(self.prod, &plan.connector.name);
+                    if let Some(reason) = &plan.nothing_to_do {
+                        confirm = confirm.blocked(format!("Nothing to do: {reason}."));
+                    }
+                    self.dialog = Some(Dialog::ConnectorPlan { plan, confirm });
+                }
+            }
+            Event::ConnectorChanged {
+                connector,
+                action,
+                steps,
+            } => {
+                self.close_pending(Operation::ApplyConnectorPlan);
+                self.flash_info(match action {
+                    ConnectorAction::Pause => format!("paused {connector}"),
+                    ConnectorAction::Resume => format!("resumed {connector}"),
+                    ConnectorAction::Restart { .. } => {
+                        format!("restarted {connector} ({steps} restart(s) requested)")
+                    }
+                    ConnectorAction::RestartTask(id) => {
+                        format!("restarted task {id} of {connector}")
+                    }
+                });
+                // Workers apply changes asynchronously; look again soon.
+                self.connect.refresh.expire();
+                if let Some(view) = self.connector.as_mut() {
+                    view.refresh.expire();
+                }
+            }
             Event::Failed { operation, message } => {
                 match operation {
+                    Operation::ListConnectors => {
+                        self.connect.refresh.answered();
+                        // Shown in place of the list rather than flashed on every refresh.
+                        if self.screen == Screen::Connectors {
+                            self.connect.error = Some(message);
+                            return None;
+                        }
+                    }
+                    Operation::DescribeConnector => {
+                        if let Some(view) = self.connector.as_mut() {
+                            view.refresh.answered();
+                        }
+                    }
                     Operation::DescribeCluster => self.brokers.refresh.answered(),
                     Operation::ListGroups => self.groups.refresh.answered(),
                     Operation::DescribeGroup => {
@@ -886,6 +961,7 @@ impl AppState {
             Action::ShowGroups => self.show_groups(),
             Action::ShowSchemas => self.show_schemas(),
             Action::ShowBrokers => self.show_brokers(),
+            Action::ShowConnect => self.show_connect(),
             Action::OpenPalette => {
                 self.show_help = false;
                 self.palette = Some(Palette::default());
@@ -947,6 +1023,8 @@ impl AppState {
                 Screen::Schemas => self.update_schemas(action),
                 Screen::SchemaDetail => self.update_subject(action),
                 Screen::Brokers => self.update_brokers(action),
+                Screen::Connectors => self.update_connectors(action),
+                Screen::ConnectorDetail => self.update_connector(action),
             },
         }
     }
@@ -1029,10 +1107,13 @@ impl AppState {
             | Screen::TopicConfig
             | Screen::Schemas
             | Screen::SchemaDetail
-            | Screen::Brokers => {
+            | Screen::Brokers
+            | Screen::Connectors
+            | Screen::ConnectorDetail => {
                 self.group_detail = None;
                 self.topic_config = None;
                 self.subject = None;
+                self.connector = None;
                 self.screen = Screen::Topics;
                 Some(Effect::Kafka(Command::ListTopics))
             }
@@ -1048,10 +1129,13 @@ impl AppState {
             | Screen::TopicConfig
             | Screen::Schemas
             | Screen::SchemaDetail
-            | Screen::Brokers => None,
+            | Screen::Brokers
+            | Screen::Connectors
+            | Screen::ConnectorDetail => None,
         };
         self.topic_config = None;
         self.subject = None;
+        self.connector = None;
         self.screen = Screen::Groups;
         self.group_detail = None;
         self.groups.refresh.sent();
@@ -1107,6 +1191,7 @@ impl AppState {
         self.topic_config = None;
         self.group_detail = None;
         self.subject = None;
+        self.connector = None;
         let open = match target {
             Target::Topic(name) => {
                 // Keep the list in step, so going back lands on this topic.
@@ -1125,6 +1210,10 @@ impl AppState {
                 self.schemas.filter.clear();
                 self.open_subject(name)
             }
+            Target::Connector(name) => {
+                self.connect.filter.clear();
+                self.open_connector(name)
+            }
         };
         Some(match leave {
             Some(stop) => Effect::Many(vec![stop, open]),
@@ -1141,6 +1230,7 @@ impl AppState {
         self.topic_config = None;
         self.group_detail = None;
         self.subject = None;
+        self.connector = None;
         self.screen = Screen::Brokers;
         self.brokers.refresh.sent();
         let describe = Effect::Kafka(Command::DescribeCluster);
@@ -1185,6 +1275,7 @@ impl AppState {
         self.topic_config = None;
         self.group_detail = None;
         self.subject = None;
+        self.connector = None;
         self.screen = Screen::Schemas;
         let list = Effect::Kafka(Command::ListSubjects);
         Some(match leave {
@@ -1284,6 +1375,173 @@ impl AppState {
         self.fetch_shown_versions()
     }
 
+    fn show_connect(&mut self) -> Option<Effect> {
+        let leave = match self.screen {
+            Screen::Connectors => return None,
+            Screen::Messages | Screen::Detail => self.leave_tail(Screen::Connectors),
+            _ => None,
+        };
+        self.topic_config = None;
+        self.group_detail = None;
+        self.subject = None;
+        self.connector = None;
+        self.screen = Screen::Connectors;
+        self.connect.refresh.sent();
+        let list = Effect::Kafka(Command::ListConnectors);
+        Some(match leave {
+            Some(stop) => Effect::Many(vec![stop, list]),
+            None => list,
+        })
+    }
+
+    fn update_connectors(&mut self, action: Action) -> Option<Effect> {
+        let len = self.connect.visible().len();
+        let selected = self.connect.table.selected().unwrap_or(0);
+        let table = &mut self.connect.table;
+        let mut select = |i: usize| table.select(Some(i.min(len.saturating_sub(1))));
+        match action {
+            Action::Up => select(selected.saturating_sub(1)),
+            Action::Down => select(selected + 1),
+            Action::PageUp => select(selected.saturating_sub(10)),
+            Action::PageDown => select(selected + 10),
+            Action::Top => select(0),
+            Action::Bottom => select(len),
+            Action::Refresh => {
+                self.connect.refresh.sent();
+                return Some(Effect::Kafka(Command::ListConnectors));
+            }
+            Action::Back if !self.connect.filter.is_empty() => self.set_filter(String::new()),
+            Action::Back => return self.show_topics(),
+            Action::Open => {
+                let name = self.connect.selected()?.name.clone();
+                return Some(self.open_connector(name));
+            }
+            Action::PauseConnector | Action::ResumeConnector | Action::RestartConnector => {
+                let connector = self.connect.selected()?.clone();
+                return self.begin_connector_action(&connector, action);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn open_connector(&mut self, name: String) -> Effect {
+        let mut view = ConnectorView::new(name.clone());
+        view.refresh.sent();
+        self.connector = Some(view);
+        self.screen = Screen::ConnectorDetail;
+        Effect::Kafka(Command::DescribeConnector(name))
+    }
+
+    fn update_connector(&mut self, action: Action) -> Option<Effect> {
+        let view = self.connector.as_mut()?;
+        let len = view.connector.as_ref().map_or(0, |c| c.tasks.len());
+        let selected = view.table.selected().unwrap_or(0);
+        let select = |view: &mut ConnectorView, i: usize| {
+            view.table.select(Some(i.min(len.saturating_sub(1))));
+        };
+        match action {
+            Action::Up => select(view, selected.saturating_sub(1)),
+            Action::Down => select(view, selected + 1),
+            Action::Top => select(view, 0),
+            Action::Bottom => select(view, len),
+            Action::PageDown => view.scroll = view.scroll.saturating_add(10),
+            Action::PageUp => view.scroll = view.scroll.saturating_sub(10),
+            Action::Refresh => {
+                view.refresh.sent();
+                return Some(Effect::Kafka(Command::DescribeConnector(view.name.clone())));
+            }
+            Action::Back => {
+                self.connector = None;
+                self.screen = Screen::Connectors;
+                self.connect.refresh.sent();
+                return Some(Effect::Kafka(Command::ListConnectors));
+            }
+            Action::PauseConnector
+            | Action::ResumeConnector
+            | Action::RestartConnector
+            | Action::RestartTask => {
+                let Some(connector) = view.connector.clone() else {
+                    self.flash_error("the connector is still loading");
+                    return None;
+                };
+                if action == Action::RestartTask {
+                    let id = view.selected_task()?.id;
+                    if !self.check_writable("restarting tasks") {
+                        return None;
+                    }
+                    return Some(
+                        self.plan_connector_action(
+                            connector.name,
+                            ConnectorAction::RestartTask(id),
+                        ),
+                    );
+                }
+                return self.begin_connector_action(&connector, action);
+            }
+            Action::ConnectorGroup => {
+                let Some(connector) = view.connector.as_ref() else {
+                    self.flash_error("the connector is still loading");
+                    return None;
+                };
+                let Some(group) = connector.group() else {
+                    let message = format!(
+                        "{} is a {} connector: only sinks read with a consumer group",
+                        connector.name,
+                        connector.kind.label()
+                    );
+                    self.flash_error(message);
+                    return None;
+                };
+                return self.go_to(Target::Group(group));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Pause, resume or restart: checks the profile, asks what to restart, then plans.
+    fn begin_connector_action(
+        &mut self,
+        connector: &kaffy_kafka::Connector,
+        action: Action,
+    ) -> Option<Effect> {
+        if !self.check_writable("changing connectors") {
+            return None;
+        }
+        let name = connector.name.clone();
+        let action = match action {
+            Action::PauseConnector => ConnectorAction::Pause,
+            Action::ResumeConnector => ConnectorAction::Resume,
+            Action::RestartConnector => {
+                let failed = connector.tasks_in(&ConnectState::Failed)
+                    + usize::from(connector.state == ConnectState::Failed);
+                self.dialog = Some(Dialog::Choice {
+                    title: format!("Restart {name}"),
+                    options: vec![
+                        ('f', format!("only what failed ({failed} now)")),
+                        (
+                            'a',
+                            format!("the connector and all {} task(s)", connector.tasks.len()),
+                        ),
+                    ],
+                    purpose: ChoicePurpose::RestartScope { connector: name },
+                });
+                return None;
+            }
+            _ => return None,
+        };
+        Some(self.plan_connector_action(name, action))
+    }
+
+    fn plan_connector_action(&mut self, connector: String, action: ConnectorAction) -> Effect {
+        self.dialog = Some(Dialog::Pending {
+            title: format!("Checking {connector}…"),
+            operation: Operation::PlanConnectorAction,
+        });
+        Effect::Kafka(Command::PlanConnectorAction { connector, action })
+    }
+
     fn leave_tail(&mut self, to: Screen) -> Option<Effect> {
         self.tail = None;
         self.detail = None;
@@ -1303,6 +1561,18 @@ impl AppState {
             Screen::Groups if self.groups.refresh.due() => {
                 self.groups.refresh.sent();
                 Some(Effect::Kafka(Command::ListGroups))
+            }
+            Screen::Connectors if self.connect.refresh.due() => {
+                self.connect.refresh.sent();
+                Some(Effect::Kafka(Command::ListConnectors))
+            }
+            Screen::ConnectorDetail => {
+                let view = self.connector.as_mut()?;
+                if !view.refresh.due() {
+                    return None;
+                }
+                view.refresh.sent();
+                Some(Effect::Kafka(Command::DescribeConnector(view.name.clone())))
             }
             Screen::GroupDetail => {
                 let view = self.group_detail.as_mut()?;
@@ -1530,7 +1800,8 @@ impl AppState {
                 | Dialog::DeleteTopic { confirm, .. }
                 | Dialog::DeleteRecords { confirm, .. }
                 | Dialog::ConfigChange { confirm, .. }
-                | Dialog::RegisterSchema { confirm, .. },
+                | Dialog::RegisterSchema { confirm, .. }
+                | Dialog::ConnectorPlan { confirm, .. },
                 action,
             ) => {
                 let confirmed = match action {
@@ -1603,6 +1874,12 @@ impl AppState {
                 });
                 Some(Effect::Edit { template })
             }
+            ChoicePurpose::RestartScope { connector } => Some(self.plan_connector_action(
+                connector,
+                ConnectorAction::Restart {
+                    only_failed: c == 'f',
+                },
+            )),
             ChoicePurpose::TemplateError { text } => {
                 self.editing = Some(Editing {
                     template: text.clone(),
@@ -1706,6 +1983,18 @@ impl AppState {
                 Some(Effect::Kafka(Command::AlterTopicConfig {
                     topic,
                     changes: vec![(name, new)],
+                }))
+            }
+            Dialog::ConnectorPlan { plan, .. } => {
+                let connector = plan.connector.name;
+                self.dialog = Some(Dialog::Pending {
+                    title: format!("Updating {connector}…"),
+                    operation: Operation::ApplyConnectorPlan,
+                });
+                Some(Effect::Kafka(Command::ApplyConnectorPlan {
+                    connector,
+                    action: plan.action,
+                    steps: plan.steps,
                 }))
             }
             other => {
@@ -2289,6 +2578,7 @@ impl AppState {
             (Screen::Messages | Screen::Detail, Some(tail)) => &tail.filter,
             (Screen::Groups | Screen::GroupDetail, _) => &self.groups.filter,
             (Screen::Schemas | Screen::SchemaDetail, _) => &self.schemas.filter,
+            (Screen::Connectors | Screen::ConnectorDetail, _) => &self.connect.filter,
             _ => &self.topic_filter,
         }
     }
@@ -2303,6 +2593,10 @@ impl AppState {
             (Screen::Schemas | Screen::SchemaDetail, _) => {
                 self.schemas.filter = value;
                 self.schemas.clamp_selection();
+            }
+            (Screen::Connectors | Screen::ConnectorDetail, _) => {
+                self.connect.filter = value;
+                self.connect.clamp_selection();
             }
             _ => {
                 self.topic_filter = value;
@@ -3633,5 +3927,218 @@ mod tests {
         state.update(Action::InputChar('x'));
         assert_eq!(state.update(Action::InputSubmit), None);
         assert!(state.flash.as_ref().unwrap().error);
+    }
+
+    fn connector(
+        name: &str,
+        kind: kaffy_kafka::ConnectorKind,
+        tasks: &[ConnectState],
+    ) -> kaffy_kafka::Connector {
+        kaffy_kafka::Connector {
+            name: name.to_owned(),
+            kind,
+            state: ConnectState::Running,
+            worker: "w1:8083".to_owned(),
+            trace: None,
+            tasks: tasks
+                .iter()
+                .enumerate()
+                .map(|(i, s)| kaffy_kafka::ConnectTask {
+                    id: i as i32,
+                    state: s.clone(),
+                    worker: "w1:8083".to_owned(),
+                    trace: None,
+                })
+                .collect(),
+            config: vec![],
+            topics: None,
+        }
+    }
+
+    /// Opens the connect tab with a sink (one failed task) and a source.
+    fn connect_tab(state: &mut AppState) {
+        assert_eq!(
+            state.update(Action::ShowConnect),
+            Some(Effect::Kafka(Command::ListConnectors))
+        );
+        state.on_event(Event::Connectors(kaffy_kafka::ConnectCluster {
+            version: Some("3.9.0".to_owned()),
+            kafka_cluster_id: None,
+            connectors: vec![
+                connector(
+                    "pg-sink",
+                    kaffy_kafka::ConnectorKind::Sink,
+                    &[ConnectState::Running, ConnectState::Failed],
+                ),
+                connector(
+                    "cdc",
+                    kaffy_kafka::ConnectorKind::Source,
+                    &[ConnectState::Running],
+                ),
+            ],
+        }));
+    }
+
+    fn plan_command(effect: Option<Effect>) -> ConnectorAction {
+        match effect {
+            Some(Effect::Kafka(Command::PlanConnectorAction { action, .. })) => action,
+            other => panic!("expected a plan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connect_tab_lists_and_refreshes() {
+        let mut state = with_topics();
+        connect_tab(&mut state);
+        assert_eq!(state.screen, Screen::Connectors);
+        assert_eq!(state.connect.visible().len(), 2);
+        assert_eq!(state.update(Action::Tick), None, "just answered");
+        state.connect.refresh.answered_long_ago();
+        assert_eq!(
+            state.update(Action::Tick),
+            Some(Effect::Kafka(Command::ListConnectors))
+        );
+
+        // A failed listing is shown in place, not flashed on every refresh.
+        state.on_event(Event::Failed {
+            operation: Operation::ListConnectors,
+            message: "kafka connect: connection refused".to_owned(),
+        });
+        assert!(state.flash.is_none());
+        assert!(state.connect.error.as_deref().unwrap().contains("refused"));
+
+        state.update(Action::BeginInput(InputKind::Filter));
+        state.update(Action::InputChar('c'));
+        state.update(Action::InputChar('d'));
+        assert_eq!(state.connect.visible().len(), 1);
+    }
+
+    #[test]
+    fn connector_changes_are_planned_previewed_then_applied() {
+        let mut state = writable(false);
+        connect_tab(&mut state);
+        assert_eq!(
+            state.update(Action::Open),
+            Some(Effect::Kafka(Command::DescribeConnector(
+                "pg-sink".to_owned()
+            )))
+        );
+        let sink = state.connect.cluster.as_ref().unwrap().connectors[0].clone();
+        state.on_event(Event::ConnectorDetail(sink.clone()));
+        assert_eq!(state.screen, Screen::ConnectorDetail);
+
+        assert_eq!(
+            plan_command(state.update(Action::PauseConnector)),
+            ConnectorAction::Pause
+        );
+        assert!(matches!(state.dialog, Some(Dialog::Pending { .. })));
+        let plan = kaffy_kafka::ConnectorPlan::new(sink.clone(), ConnectorAction::Pause);
+        state.on_event(Event::ConnectorPlan(plan));
+        assert!(matches!(state.dialog, Some(Dialog::ConnectorPlan { .. })));
+        assert_eq!(
+            state.update(Action::DialogKey('y')),
+            Some(Effect::Kafka(Command::ApplyConnectorPlan {
+                connector: "pg-sink".to_owned(),
+                action: ConnectorAction::Pause,
+                steps: vec![kaffy_kafka::ConnectStep::Pause],
+            }))
+        );
+        state.on_event(Event::ConnectorChanged {
+            connector: "pg-sink".to_owned(),
+            action: ConnectorAction::Pause,
+            steps: 1,
+        });
+        assert!(state.dialog.is_none());
+        assert_eq!(state.flash.as_ref().unwrap().text, "paused pg-sink");
+
+        // Restart asks what to restart first.
+        assert_eq!(state.update(Action::RestartConnector), None);
+        assert!(matches!(state.dialog, Some(Dialog::Choice { .. })));
+        assert_eq!(
+            plan_command(state.update(Action::DialogKey('f'))),
+            ConnectorAction::Restart { only_failed: true }
+        );
+
+        // The selected task, on its own.
+        state.dialog = None;
+        state.update(Action::Down);
+        assert_eq!(
+            plan_command(state.update(Action::RestartTask)),
+            ConnectorAction::RestartTask(1)
+        );
+    }
+
+    #[test]
+    fn connector_plans_with_nothing_to_do_cannot_be_confirmed() {
+        let mut state = writable(false);
+        connect_tab(&mut state);
+        let cdc = state.connect.cluster.as_ref().unwrap().connectors[1].clone();
+        state.update(Action::Down);
+        plan_command(state.update(Action::ResumeConnector));
+        state.on_event(Event::ConnectorPlan(kaffy_kafka::ConnectorPlan::new(
+            cdc,
+            ConnectorAction::Resume,
+        )));
+        assert_eq!(state.update(Action::DialogKey('y')), None);
+        assert!(matches!(state.dialog, Some(Dialog::ConnectorPlan { .. })));
+    }
+
+    #[test]
+    fn connector_changes_on_production_need_the_name_typed() {
+        let mut state = writable(true);
+        connect_tab(&mut state);
+        let sink = state.connect.cluster.as_ref().unwrap().connectors[0].clone();
+        plan_command(state.update(Action::PauseConnector));
+        state.on_event(Event::ConnectorPlan(kaffy_kafka::ConnectorPlan::new(
+            sink,
+            ConnectorAction::Pause,
+        )));
+        assert_eq!(state.update(Action::DialogKey('y')), None);
+        state.update(Action::DialogBackspace);
+        assert_eq!(type_and_enter(&mut state, "pg-sin"), None);
+        assert!(matches!(
+            type_and_enter(&mut state, "k"),
+            Some(Effect::Kafka(Command::ApplyConnectorPlan { .. }))
+        ));
+    }
+
+    #[test]
+    fn read_only_profiles_cannot_change_connectors() {
+        let mut state = with_topics();
+        connect_tab(&mut state);
+        for action in [
+            Action::PauseConnector,
+            Action::ResumeConnector,
+            Action::RestartConnector,
+        ] {
+            assert_eq!(state.update(action), None);
+            assert!(state.dialog.is_none());
+            assert!(state.flash.as_ref().unwrap().text.contains("read-only"));
+        }
+    }
+
+    #[test]
+    fn sink_connectors_open_their_consumer_group() {
+        let mut state = with_topics();
+        connect_tab(&mut state);
+        state.update(Action::Open);
+        let sink = state.connect.cluster.as_ref().unwrap().connectors[0].clone();
+        state.on_event(Event::ConnectorDetail(sink));
+        assert_eq!(
+            state.update(Action::ConnectorGroup),
+            Some(Effect::Kafka(Command::DescribeGroup(
+                "connect-pg-sink".to_owned()
+            )))
+        );
+        assert_eq!(state.screen, Screen::GroupDetail);
+        assert!(state.connector.is_none());
+
+        state.update(Action::ShowConnect);
+        state.update(Action::Down);
+        state.update(Action::Open);
+        let cdc = state.connect.cluster.as_ref().unwrap().connectors[1].clone();
+        state.on_event(Event::ConnectorDetail(cdc));
+        assert_eq!(state.update(Action::ConnectorGroup), None);
+        assert!(state.flash.as_ref().unwrap().text.contains("only sinks"));
     }
 }

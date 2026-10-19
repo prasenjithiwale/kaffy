@@ -21,10 +21,12 @@ serde_json.workspace = true
 sha2.workspace = true
 futures.workspace = true
 rdkafka.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
 tokio = { workspace = true, features = ["net", "io-util"] }

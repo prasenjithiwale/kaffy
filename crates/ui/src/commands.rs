@@ -40,8 +40,8 @@ pub struct CommandDef {
 
 use Screen::*;
 
-const LISTS: &[Screen] = &[Topics, Messages, Groups, Schemas];
-const OPENABLE: &[Screen] = &[Topics, Messages, Groups, Schemas];
+const LISTS: &[Screen] = &[Topics, Messages, Groups, Schemas, Connectors];
+const OPENABLE: &[Screen] = &[Topics, Messages, Groups, Schemas, Connectors];
 const REFRESHABLE: &[Screen] = &[
     Topics,
     Messages,
@@ -51,7 +51,10 @@ const REFRESHABLE: &[Screen] = &[
     SchemaDetail,
     TopicConfig,
     Brokers,
+    Connectors,
+    ConnectorDetail,
 ];
+const CONNECT: &[Screen] = &[Connectors, ConnectorDetail];
 const TAIL: &[Screen] = &[Messages, Detail];
 
 macro_rules! cmd {
@@ -332,6 +335,56 @@ pub static COMMANDS: &[CommandDef] = &[
         Action::EditSchema
     ),
     cmd!(
+        "pause-connector",
+        "pause",
+        "Pause the connector",
+        Scope::On(CONNECT),
+        ["p"],
+        true,
+        true,
+        Action::PauseConnector
+    ),
+    cmd!(
+        "resume-connector",
+        "resume",
+        "Resume the connector",
+        Scope::On(CONNECT),
+        ["u"],
+        true,
+        true,
+        Action::ResumeConnector
+    ),
+    cmd!(
+        "restart-connector",
+        "restart",
+        "Restart the connector (all or failed tasks)",
+        Scope::On(CONNECT),
+        ["R"],
+        true,
+        true,
+        Action::RestartConnector
+    ),
+    cmd!(
+        "restart-task",
+        "restart task",
+        "Restart the selected task",
+        Scope::On(&[ConnectorDetail]),
+        ["t"],
+        true,
+        true,
+        Action::RestartTask
+    ),
+    cmd!(
+        "connector-group",
+        "consumer group",
+        "Open the sink connector's consumer group",
+        Scope::On(&[ConnectorDetail]),
+        ["c"],
+        true,
+        true,
+        Action::ConnectorGroup
+    ),
+    cmd!(
         "refresh",
         "refresh",
         "Refresh",
@@ -432,6 +485,16 @@ pub static COMMANDS: &[CommandDef] = &[
         Action::ShowBrokers
     ),
     cmd!(
+        "connect",
+        "connect",
+        "Kafka Connect connectors",
+        Scope::Everywhere,
+        ["5"],
+        false,
+        true,
+        Action::ShowConnect
+    ),
+    cmd!(
         "palette",
         "commands",
         "Command palette",
@@ -502,6 +565,8 @@ mod tests {
             Schemas,
             SchemaDetail,
             Brokers,
+            Connectors,
+            ConnectorDetail,
         ] {
             let mut seen = HashSet::new();
             for command in on(screen) {

@@ -4,8 +4,8 @@
 //! shows exactly what will happen, and nothing is sent until it is confirmed.
 
 use kaffy_kafka::{
-    Compatibility, DeleteRecordsPlan, NewTopic, Operation, ProduceRequest, ReplayPlan,
-    ReplayProgress, ResetPlan, SchemaType,
+    Compatibility, ConnectorPlan, DeleteRecordsPlan, NewTopic, Operation, ProduceRequest,
+    ReplayPlan, ReplayProgress, ResetPlan, SchemaType,
 };
 
 use crate::schemas::DiffLine;
@@ -74,6 +74,11 @@ pub enum Dialog {
         compatibility: Compatibility,
         confirm: Confirm,
     },
+    /// Pause, resume or restart, with the connector's current status.
+    ConnectorPlan {
+        plan: ConnectorPlan,
+        confirm: Confirm,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +95,10 @@ pub enum ChoicePurpose {
     ExportFormat,
     NewSubjectType {
         subject: String,
+    },
+    /// Restart everything, or only what failed.
+    RestartScope {
+        connector: String,
     },
     /// The edited template did not parse.
     TemplateError {

@@ -20,6 +20,8 @@ write shows a preview and waits for you to confirm. One static binary for Linux 
 - **Safe writes:** reset offsets, produce (in `$EDITOR`), edit and re-produce, replay a filtered range,
   tombstones, create/delete topics, change topic configs, delete records, register schemas. Each one shows
   exactly what will change first. Profiles are read-only unless you say otherwise.
+- **Kafka Connect:** every connector's state and tasks, the error that failed a task, its config with
+  secrets hidden, and the consumer group a sink reads with; pause, resume and restart connectors or single tasks.
 - **Schemas and brokers:** browse subjects, diff versions, edit with a compatibility check; see broker
   health and every offline or under-replicated partition.
 - **Clusters:** plaintext, SSL/mTLS, SASL (PLAIN, SCRAM), Confluent Cloud and Amazon MSK with IAM. Passwords
@@ -48,8 +50,10 @@ Things kaffy doesn't do yet, so you know before you try:
   but that is untested.
 - **Authentication:** SASL PLAIN, SCRAM-SHA-256/512, TLS client certificates and Amazon MSK IAM. Kerberos
   (GSSAPI) and generic OAuth/OIDC (SASL/OAUTHBEARER outside MSK) aren't supported.
-- **Kafka only, plus Schema Registry:** no Kafka Connect, ksqlDB, ACLs or quotas, and no Confluent Cloud or
-  MSK management APIs (environments, API keys, cluster settings).
+- **Kafka, Schema Registry and Kafka Connect:** no ksqlDB, ACLs or quotas, and no Confluent Cloud or MSK
+  management APIs (environments, API keys, cluster settings). Connect is read through its REST API, so
+  Confluent Cloud's fully managed connectors and MSK Connect, which have their own APIs, aren't shown.
+  kaffy doesn't create, delete or reconfigure connectors.
 - **Messages are held in memory:** up to 5,000 per topic view, starting from the last 100 per partition by
   default. Older data is read a page at a time (see below); export writes the messages loaded and shown.
 - **Payload formats:** JSON, text, Avro, JSON Schema and Protobuf; anything else is shown as a hex dump.
@@ -85,12 +89,13 @@ To build from source, see [Development](#development).
 kaffy --demo                                  # fake cluster with live data, no broker needed
 kaffy --bootstrap localhost:9092              # plaintext broker, no config file
 kaffy --bootstrap localhost:9092 --schema-registry http://localhost:8081
+kaffy --bootstrap localhost:9092 --connect http://localhost:8083      # with the Kafka Connect tab
 kaffy --profile staging                       # a profile from ~/.config/kaffy/config.toml
 kaffy --profile staging --topics 'checkout-*' --groups 'checkout-*'   # only what you work on
 ```
 
-Press `?` on any screen for its keys, and `1`–`4` to switch between topics, consumer groups, schemas and
-brokers. Logs go to `~/Library/Caches/kaffy/kaffy.log` on macOS (`~/.cache/kaffy/kaffy.log` on Linux); set
+Press `?` on any screen for its keys, and `1`–`5` to switch between topics, consumer groups, schemas,
+brokers and Kafka Connect. Logs go to `~/Library/Caches/kaffy/kaffy.log` on macOS (`~/.cache/kaffy/kaffy.log` on Linux); set
 `RUST_LOG=debug` for more.
 
 ## Configuration
@@ -190,8 +195,8 @@ macOS Terminal, it uses `terminal`. Choose one with `--theme dark|light|terminal
 
 ## Keys
 
-Press `?` on any screen for its keys. `1`, `2`, `3` and `4` switch between topics, consumer groups, schemas
-and brokers.
+Press `?` on any screen for its keys. `1`, `2`, `3`, `4` and `5` switch between topics, consumer groups,
+schemas, brokers and Kafka Connect.
 
 **Command palette:** `:` or `Ctrl-P` opens a search box. Type part of a command ("reset", "tomb") to run it,
 or part of a topic, consumer group or subject name to jump straight to it. Matching is fuzzy: `sr` finds
@@ -222,6 +227,8 @@ quit = []                    # unbound; ctrl-c always quits
 | groups | `⏎` open, `R` reset offsets, `/` filter, `r` refresh |
 | group detail | `R` reset offsets, `r` refresh |
 | brokers | `↑↓` move through problem partitions, `r` refresh |
+| connect | `⏎` open, `p` pause, `u` resume, `R` restart, `/` filter, `r` refresh |
+| connector | `↑↓` task, `t` restart task, `p` pause, `u` resume, `R` restart, `c` consumer group, `PgUp`/`PgDn` scroll config |
 
 ### Message filter
 
@@ -263,6 +270,33 @@ as likely down. The screen refreshes every 5 seconds.
 The controller shown is the one brokers report to clients. On KRaft clusters that is a broker that forwards
 requests to the controller quorum, not the quorum's active controller.
 
+## Kafka Connect
+
+Point a profile at a Connect cluster's REST API (any worker, or the load balancer in front of them):
+
+```toml
+[profiles.staging]
+connect = { url = "https://connect.staging:8083", username = "kaffy", password_env = "KAFFY_STAGING_CONNECT_SECRET" }
+```
+
+or pass `--connect <url>` for one run. `username` and `password_env` are only needed when the REST API has
+basic auth enabled. TLS uses the system's CA certificates.
+
+The Connect tab (`5`) lists every connector with its type, state, tasks (failures first) and class, refreshed
+every 5 seconds. Opening one shows its worker, topics, the consumer group a sink connector reads with
+(`connect-<name>`, or its `consumer.override.group.id`; `c` opens it in the groups tab), each task with its
+state and worker, the error of the selected failed task (the exception and its causes first, then the stack),
+and the connector's config.
+
+Connect's REST API returns configs in plain text, so kaffy hides values whose names look like secrets
+(`password`, `secret`, `token`, `credential`, `jaas`, `*.key`, …) and passwords in URLs
+(`jdbc:postgresql://user:****@db/x`) before they reach the screen. References to config providers
+(`${file:/secrets.properties:password}`) are shown, since they aren't secrets. Check what your connectors
+call their secrets: the masking goes by name.
+
+Workers before Kafka 2.3 can't list connectors with their status in one request; kaffy then asks for each
+connector separately.
+
 ## Changing things
 
 Writes are disabled unless the profile has `read_only = false`, and the Kafka worker refuses them again
@@ -289,6 +323,12 @@ on profiles with `prod = true` you type the group or topic name instead.
   topic's other settings, and kaffy reads the config back to confirm it took effect.
 - **Delete records** (`T`): remove everything before an offset or a time (DeleteRecords). **Tombstones**
   (`K` on a message): produce a null value for its key, which deletes the key on compacted topics.
+- **Connectors** (`p`, `u`, `R`, `t` in the Connect tab): pause or resume a connector with its tasks, or restart
+  it. A restart asks whether to restart only what failed or the connector and all of its tasks; `t` restarts
+  the selected task. kaffy reads the connector's status again first, and the preview lists every REST call it
+  will make with the current state of what it restarts. Nothing is sent when there is nothing to do (pausing a
+  paused connector, restarting one where nothing failed). Workers apply changes asynchronously, so the new
+  state shows on the next refresh.
 
 Deleting a topic and deleting records can't be undone, so they always require typing the topic name,
 on every profile.
@@ -301,7 +341,7 @@ on every profile.
 crates/
 ├── app/     # `kaffy` binary: CLI, event loop, keymap, clipboard
 ├── ui/      # AppState + reducer, dialogs, produce templates, export, ratatui views
-├── kafka/   # rdkafka worker (tail, seek, groups, resets, produce, replay) and the --demo fake cluster
+├── kafka/   # rdkafka worker (tail, seek, groups, resets, produce, replay), Kafka Connect client, --demo fake cluster
 ├── schema/  # payload decoding: JSON, text, hex, Avro, JSON Schema, Protobuf; Schema Registry client
 └── config/  # cluster profiles → librdkafka properties
 ```
@@ -342,6 +382,10 @@ docker compose -f dev/docker-compose.yml up -d --wait
 cargo test -p kaffy-schema --test real_registry -- --ignored
 cargo test -p kaffy-kafka --test schema_registry -- --ignored
 cargo run -- --bootstrap localhost:29092 --schema-registry http://localhost:8081
+
+# Kafka Connect: a worker on 8083 with Kafka's FileStream connectors (connect-distributed, with
+# plugin.path pointing at libs/connect-file-<version>.jar); KAFFY_TEST_CONNECT overrides the URL
+cargo test -p kaffy-kafka --test kafka_connect -- --ignored
 ```
 
 ## Releases

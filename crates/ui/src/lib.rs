@@ -2,6 +2,7 @@
 
 pub mod brokers;
 pub mod commands;
+pub mod connect;
 pub mod dialog;
 pub mod export;
 pub mod filter;

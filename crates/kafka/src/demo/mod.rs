@@ -18,6 +18,7 @@ use crate::{
     Worker,
 };
 
+mod connect;
 mod ops;
 
 const PARTITIONS: i32 = 3;
@@ -48,6 +49,7 @@ pub fn spawn_demo() -> Worker {
 async fn run(mut commands: mpsc::UnboundedReceiver<Command>, events: mpsc::Sender<Event>) {
     let started_ms = now_ms();
     let cluster = ops::Cluster::new(started_ms);
+    let mut connect = connect::Connect::new();
     let mut tail: Option<(mpsc::UnboundedSender<Command>, JoinHandle<()>)> = None;
     // Session and topic of the running tail, to show produced records in it.
     let mut tailing: Option<(u64, String)> = None;
@@ -313,6 +315,38 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, events: mpsc::Sende
                         version,
                     },
                     Err(e) => failed(Operation::RegisterSchema, e),
+                };
+                let _ = events.send(event).await;
+            }
+            Command::ListConnectors => {
+                let _ = events.send(Event::Connectors(connect.list())).await;
+            }
+            Command::DescribeConnector(name) => {
+                let event = match connect.describe(&name) {
+                    Ok(connector) => Event::ConnectorDetail(connector),
+                    Err(e) => failed(Operation::DescribeConnector, e),
+                };
+                let _ = events.send(event).await;
+            }
+            Command::PlanConnectorAction { connector, action } => {
+                let event = match connect.plan(&connector, action) {
+                    Ok(plan) => Event::ConnectorPlan(plan),
+                    Err(e) => failed(Operation::PlanConnectorAction, e),
+                };
+                let _ = events.send(event).await;
+            }
+            Command::ApplyConnectorPlan {
+                connector,
+                action,
+                steps,
+            } => {
+                let event = match connect.apply(&connector, &steps) {
+                    Ok(steps) => Event::ConnectorChanged {
+                        connector,
+                        action,
+                        steps,
+                    },
+                    Err(e) => failed(Operation::ApplyConnectorPlan, e),
                 };
                 let _ = events.send(event).await;
             }

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind};
 use futures::StreamExt;
-use kaffy_config::{Config, NameFilter, Profile, SchemaRegistry};
+use kaffy_config::{Config, KafkaConnect, NameFilter, Profile, SchemaRegistry};
 use kaffy_kafka::{Command, Worker};
 use kaffy_ui::keymap::Keymap;
 use kaffy_ui::theme::ThemeName;
@@ -37,6 +37,10 @@ struct Args {
     #[arg(long, value_name = "URL")]
     schema_registry: Option<String>,
 
+    /// Kafka Connect REST URL for the connectors tab; overrides the profile's
+    #[arg(long, value_name = "URL")]
+    connect: Option<String>,
+
     /// Colors: dark, light or terminal (16 colors) [default: $KAFFY_THEME, the config, else detected]
     #[arg(long, value_name = "NAME")]
     theme: Option<String>,
@@ -51,7 +55,7 @@ struct Args {
     groups: Option<NameFilter>,
 
     /// Run against a built-in fake cluster; no broker needed
-    #[arg(long, conflicts_with_all = ["profile", "bootstrap", "schema_registry"])]
+    #[arg(long, conflicts_with_all = ["profile", "bootstrap", "schema_registry", "connect"])]
     demo: bool,
 }
 
@@ -129,6 +133,13 @@ fn resolve_profile(args: &Args) -> Result<Profile> {
     }
     if let Some(url) = &args.schema_registry {
         profile.schema_registry = Some(SchemaRegistry {
+            url: url.clone(),
+            username: None,
+            password_env: None,
+        });
+    }
+    if let Some(url) = &args.connect {
+        profile.connect = Some(KafkaConnect {
             url: url.clone(),
             username: None,
             password_env: None,

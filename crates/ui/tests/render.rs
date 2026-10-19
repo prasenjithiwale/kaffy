@@ -322,3 +322,112 @@ fn messages_footer_follows_rebound_pause() {
         "produce lost p and has no other key: {footer}"
     );
 }
+
+fn connectors() -> Vec<kaffy_kafka::Connector> {
+    use kaffy_kafka::{ConnectConfig, ConnectState, ConnectTask, Connector, ConnectorKind};
+    let task = |id, state: ConnectState, trace: Option<&str>| ConnectTask {
+        id,
+        state,
+        worker: "connect-1:8083".to_owned(),
+        trace: trace.map(str::to_owned),
+    };
+    let config = |pairs: &[(&str, Option<&str>)]| {
+        pairs
+            .iter()
+            .map(|(name, value)| ConnectConfig {
+                name: (*name).to_owned(),
+                value: value.map(str::to_owned),
+            })
+            .collect()
+    };
+    vec![
+        Connector {
+            name: "inventory-cdc".to_owned(),
+            kind: ConnectorKind::Source,
+            state: ConnectState::Paused,
+            worker: "connect-2:8083".to_owned(),
+            trace: None,
+            tasks: vec![task(0, ConnectState::Paused, None)],
+            config: config(&[(
+                "connector.class",
+                Some("io.debezium.connector.postgresql.PostgresConnector"),
+            )]),
+            topics: None,
+        },
+        Connector {
+            name: "user-events-to-s3".to_owned(),
+            kind: ConnectorKind::Sink,
+            state: ConnectState::Running,
+            worker: "connect-1:8083".to_owned(),
+            trace: None,
+            tasks: vec![
+                task(0, ConnectState::Running, None),
+                task(
+                    1,
+                    ConnectState::Failed,
+                    Some("org.apache.kafka.connect.errors.DataException: Access Denied"),
+                ),
+            ],
+            config: config(&[
+                ("aws.secret.access.key", None),
+                (
+                    "connector.class",
+                    Some("io.confluent.connect.s3.S3SinkConnector"),
+                ),
+                ("topics", Some("user-events")),
+            ]),
+            topics: None,
+        },
+    ]
+}
+
+fn connect_state() -> AppState {
+    let mut state = AppState::new("local", false, false);
+    state.update(Action::ShowConnect);
+    state.on_event(Event::Connectors(kaffy_kafka::ConnectCluster {
+        version: Some("3.9.0".to_owned()),
+        kafka_cluster_id: None,
+        connectors: connectors(),
+    }));
+    state
+}
+
+#[test]
+fn connectors_screen_shows_states_and_failures() {
+    let mut state = connect_state();
+    let screen = draw(&mut state);
+    assert!(screen.contains("5 Connect"));
+    assert!(screen.contains("Connect 3.9.0"));
+    assert!(screen.contains("inventory-cdc"));
+    assert!(screen.contains("‖ PAUSED"));
+    assert!(screen.contains("1 failed · 1/2 running"));
+    assert!(screen.contains("S3SinkConnector"));
+    assert!(screen.contains("pause"), "footer offers the actions");
+}
+
+#[test]
+fn connector_detail_shows_tasks_errors_and_hides_secrets() {
+    let mut state = connect_state();
+    state.update(Action::Down);
+    state.update(Action::Open);
+    state.on_event(Event::ConnectorDetail(connectors()[1].clone()));
+    state.update(Action::Down);
+    let screen = draw_sized(&mut state, 120, 24);
+    assert_eq!(state.screen, Screen::ConnectorDetail);
+    assert!(screen.contains("connect-user-events-to-s3"), "its group");
+    assert!(screen.contains("Task 1 error"));
+    assert!(screen.contains("Access Denied"));
+    assert!(screen.contains("aws.secret.access.key"));
+    assert!(screen.contains("(hidden)"));
+
+    // The preview names every request it will make.
+    state.update(Action::RestartTask);
+    state.on_event(Event::ConnectorPlan(kaffy_kafka::ConnectorPlan::new(
+        connectors()[1].clone(),
+        kaffy_kafka::ConnectorAction::RestartTask(1),
+    )));
+    let screen = draw_sized(&mut state, 120, 24);
+    assert!(screen.contains("Restart task 1 of user-events-to-s3"));
+    assert!(screen.contains("POST /connectors/user-events-to-s3/tasks/1/restart"));
+    assert!(screen.contains("✕ FAILED"));
+}

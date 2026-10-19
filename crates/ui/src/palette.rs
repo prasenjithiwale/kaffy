@@ -1,5 +1,5 @@
 //! The command palette: fuzzy search over this screen's commands and every
-//! topic, consumer group and subject kaffy has loaded.
+//! topic, consumer group, subject and connector kaffy has loaded.
 
 use crate::commands::{self, CommandDef};
 use crate::state::AppState;
@@ -29,6 +29,7 @@ pub enum Target {
     Topic(String),
     Group(String),
     Subject(String),
+    Connector(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,12 @@ impl Entry {
     pub fn text(&self) -> &str {
         match self {
             Entry::Command(id) => commands::find(id).map_or(id, |c| c.title),
-            Entry::Go(Target::Topic(name) | Target::Group(name) | Target::Subject(name)) => name,
+            Entry::Go(
+                Target::Topic(name)
+                | Target::Group(name)
+                | Target::Subject(name)
+                | Target::Connector(name),
+            ) => name,
         }
     }
 
@@ -52,6 +58,7 @@ impl Entry {
             Entry::Go(Target::Topic(_)) => "topic",
             Entry::Go(Target::Group(_)) => "group",
             Entry::Go(Target::Subject(_)) => "subject",
+            Entry::Go(Target::Connector(_)) => "connector",
         }
     }
 
@@ -71,7 +78,7 @@ pub struct Match {
 }
 
 /// Everything the palette can offer right now. Without a query only commands
-/// are listed; topics, groups and subjects join once you type.
+/// are listed; topics, groups, subjects and connectors join once you type.
 fn entries(state: &AppState, with_targets: bool) -> Vec<Entry> {
     let mut entries: Vec<Entry> = commands::on(state.screen)
         .filter(|c| c.palette)
@@ -89,6 +96,13 @@ fn entries(state: &AppState, with_targets: bool) -> Vec<Entry> {
             .flatten()
             .map(|s| s.subject.clone());
         entries.extend(subjects.map(|n| Entry::Go(Target::Subject(n))));
+        let connectors = state
+            .connect
+            .cluster
+            .iter()
+            .flat_map(|c| &c.connectors)
+            .map(|c| c.name.clone());
+        entries.extend(connectors.map(|n| Entry::Go(Target::Connector(n))));
     }
     entries
 }

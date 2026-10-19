@@ -111,6 +111,27 @@ impl Cluster {
                         Lag::Stopped,
                     )
                 },
+                // The consumers of the Connect sinks (see connect.rs).
+                group(
+                    "connect-orders-to-postgres",
+                    GroupState::Stable,
+                    &["connect-1", "connect-2", "connect-1"],
+                    &["orders"],
+                    Lag::Wave {
+                        amplitude: 25.0,
+                        period_s: 40.0,
+                    },
+                ),
+                group(
+                    "connect-user-events-to-s3",
+                    GroupState::Stable,
+                    &["connect-1", "connect-2"],
+                    &["user-events"],
+                    Lag::Spikes {
+                        height: 600.0,
+                        every_s: 60.0,
+                    },
+                ),
                 group(
                     "orders-service",
                     GroupState::Stable,

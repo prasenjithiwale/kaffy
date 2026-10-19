@@ -98,6 +98,8 @@ pub struct Profile {
     #[serde(default)]
     pub prod: bool,
     pub schema_registry: Option<SchemaRegistry>,
+    /// Kafka Connect REST API, for the connectors tab.
+    pub connect: Option<KafkaConnect>,
     /// Raw librdkafka properties, applied last so they can override anything above.
     #[serde(default)]
     pub librdkafka: BTreeMap<String, String>,
@@ -306,6 +308,24 @@ pub struct ResolvedSchemaRegistry {
     pub basic_auth: Option<(String, String)>,
 }
 
+/// A Kafka Connect cluster's REST API (a worker's URL, or a load balancer in
+/// front of the workers).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaConnect {
+    pub url: String,
+    /// Basic auth, when the REST API has it enabled.
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+}
+
+/// A Kafka Connect cluster with its secret resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConnect {
+    pub url: String,
+    pub basic_auth: Option<(String, String)>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -376,6 +396,7 @@ impl Profile {
             read_only: true,
             prod: false,
             schema_registry: None,
+            connect: None,
             librdkafka: BTreeMap::new(),
             protobuf: Vec::new(),
             topics: NameFilter::default(),
@@ -433,6 +454,13 @@ impl Profile {
             if sr.username.is_some() != sr.password_env.is_some() {
                 return Err(invalid(
                     "schema_registry needs both username and password_env, or neither",
+                ));
+            }
+        }
+        if let Some(connect) = &self.connect {
+            if connect.username.is_some() != connect.password_env.is_some() {
+                return Err(invalid(
+                    "connect needs both username and password_env, or neither",
                 ));
             }
         }
@@ -499,6 +527,21 @@ impl Profile {
         }))
     }
 
+    /// The Kafka Connect settings with the password read from the environment.
+    pub fn resolved_connect(&self) -> Result<Option<ResolvedConnect>, ConfigError> {
+        let Some(connect) = &self.connect else {
+            return Ok(None);
+        };
+        let basic_auth = match (&connect.username, &connect.password_env) {
+            (Some(user), Some(var)) => Some((user.clone(), self.env_secret(var)?)),
+            _ => None,
+        };
+        Ok(Some(ResolvedConnect {
+            url: connect.url.trim_end_matches('/').to_owned(),
+            basic_auth,
+        }))
+    }
+
     fn env_secret(&self, var: &str) -> Result<String, ConfigError> {
         std::env::var(var).map_err(|_| ConfigError::MissingPasswordEnv {
             profile: self.name.clone(),
@@ -526,6 +569,7 @@ sasl = { mechanism = "SCRAM-SHA-512", username = "svc", password_env = "KAFFY_TE
 tls = { ca_location = "/tmp/ca.pem" }
 librdkafka = { "socket.timeout.ms" = "5000" }
 schema_registry = { url = "https://sr:8081/", username = "key", password_env = "KAFFY_TEST_SR_PW" }
+connect = { url = "http://connect:8083/", username = "admin", password_env = "KAFFY_TEST_CONNECT_PW" }
 "#;
 
     fn get<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -578,6 +622,18 @@ schema_registry = { url = "https://sr:8081/", username = "key", password_env = "
         assert_eq!(
             sr.basic_auth,
             Some(("key".to_owned(), "sr-secret".to_owned()))
+        );
+
+        unsafe { std::env::set_var("KAFFY_TEST_CONNECT_PW", "connect-secret") };
+        let connect = staging.resolved_connect().unwrap().unwrap();
+        assert_eq!(connect.url, "http://connect:8083");
+        assert_eq!(
+            connect.basic_auth,
+            Some(("admin".to_owned(), "connect-secret".to_owned()))
+        );
+        assert_eq!(
+            config.profile(None).unwrap().resolved_connect().unwrap(),
+            None
         );
     }
 

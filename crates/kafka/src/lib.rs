@@ -7,6 +7,7 @@
 mod admin;
 mod client;
 mod cluster;
+mod connect;
 mod decoders;
 mod demo;
 mod group_offsets;
@@ -20,6 +21,10 @@ use tokio::sync::mpsc;
 
 pub use client::spawn;
 pub use cluster::{BrokerHealth, BrokerInfo, ClusterInfo, PartitionProblem, ProblemKind};
+pub use connect::{
+    ConnectCluster, ConnectConfig, ConnectState, ConnectStep, ConnectTask, Connector,
+    ConnectorAction, ConnectorKind, ConnectorPlan, is_sensitive,
+};
 pub use demo::spawn_demo;
 pub use kaffy_schema::{Compatibility, Decoded, SchemaType, SubjectSchema};
 
@@ -37,6 +42,8 @@ pub enum Error {
     SchemaRegistry(String),
     #[error("{0}")]
     Protobuf(String),
+    #[error("{0}")]
+    Connect(String),
     #[error("{0}")]
     Auth(String),
 }
@@ -146,6 +153,22 @@ pub enum Command {
         schema_type: SchemaType,
         schema: String,
     },
+    /// Every Kafka Connect connector with its status; answered with [`Event::Connectors`].
+    ListConnectors,
+    /// One connector, with the topics it uses; answered with [`Event::ConnectorDetail`].
+    DescribeConnector(String),
+    /// Re-read the connector and work out what `action` would do, without
+    /// changing anything; answered with [`Event::ConnectorPlan`].
+    PlanConnectorAction {
+        connector: String,
+        action: ConnectorAction,
+    },
+    /// Make a plan's calls; answered with [`Event::ConnectorChanged`].
+    ApplyConnectorPlan {
+        connector: String,
+        action: ConnectorAction,
+        steps: Vec<ConnectStep>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +252,10 @@ pub enum Operation {
     FetchSchema,
     CheckSchema,
     RegisterSchema,
+    ListConnectors,
+    DescribeConnector,
+    PlanConnectorAction,
+    ApplyConnectorPlan,
 }
 
 /// Where an offset reset moves a group.
@@ -408,6 +435,15 @@ pub enum Event {
         subject: String,
         id: u32,
         version: i32,
+    },
+    Connectors(ConnectCluster),
+    ConnectorDetail(Connector),
+    ConnectorPlan(ConnectorPlan),
+    ConnectorChanged {
+        connector: String,
+        action: ConnectorAction,
+        /// REST calls made.
+        steps: usize,
     },
     /// A command failed; the UI closes whatever was waiting for it.
     Failed {

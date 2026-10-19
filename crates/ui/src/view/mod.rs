@@ -1,5 +1,6 @@
 mod brokers;
 mod config;
+mod connect;
 mod detail;
 mod dialog;
 mod groups;
@@ -38,6 +39,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         Screen::Schemas => schemas::render_list(frame, body, state),
         Screen::SchemaDetail => schemas::render_subject(frame, body, state),
         Screen::Brokers => brokers::render(frame, body, state),
+        Screen::Connectors => connect::render_list(frame, body, state),
+        Screen::ConnectorDetail => connect::render_detail(frame, body, state),
     }
     render_footer(frame, footer, state);
     dialog::render(frame, state);
@@ -69,11 +72,12 @@ fn shown_keys(state: &AppState, id: &str, all: bool) -> Option<String> {
 }
 
 /// The tabs, with the screens each one covers.
-const TABS: [(&str, &str); 4] = [
+const TABS: [(&str, &str); 5] = [
     ("1", "Topics"),
     ("2", "Groups"),
     ("3", "Schemas"),
     ("4", "Brokers"),
+    ("5", "Connect"),
 ];
 
 fn active_tab(screen: Screen) -> &'static str {
@@ -82,6 +86,7 @@ fn active_tab(screen: Screen) -> &'static str {
         Screen::Groups | Screen::GroupDetail => "2",
         Screen::Schemas | Screen::SchemaDetail => "3",
         Screen::Brokers => "4",
+        Screen::Connectors | Screen::ConnectorDetail => "5",
     }
 }
 
@@ -102,8 +107,8 @@ fn render_help(frame: &mut Frame, state: &AppState) {
         (&["page-up", "page-down"], "Page up / down"),
         (&["top", "bottom"], "First / last row (follow newest)"),
         (
-            &["topics", "groups", "schemas", "brokers"],
-            "Topics, groups, schemas, brokers",
+            &["topics", "groups", "schemas", "brokers", "connect"],
+            "Topics, groups, schemas, brokers, connect",
         ),
     ];
     let first_key = |id: &str| state.keymap.hint(id);
@@ -335,7 +340,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     // Top-level screens have nowhere to go back to.
     let top_level = matches!(
         state.screen,
-        Screen::Topics | Screen::Groups | Screen::Schemas | Screen::Brokers
+        Screen::Topics | Screen::Groups | Screen::Schemas | Screen::Brokers | Screen::Connectors
     );
     let footer = commands::on(state.screen).filter(|c| {
         c.footer && !matches!(c.id, "help" | "palette") && !(top_level && c.id == "back")

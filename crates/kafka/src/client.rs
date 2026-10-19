@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::admin::{self, Admin};
+use crate::connect::ConnectClient;
 use crate::decoders::Decoders;
 use crate::groups::Groups;
 use crate::msk_iam::Auth;
@@ -48,6 +49,12 @@ pub fn spawn(profile: &Profile) -> Result<Worker, Error> {
         None => None,
     };
     let decoders = Decoders::new(registry.clone(), &profile.protobuf).map_err(Error::Protobuf)?;
+    let connect = match profile.resolved_connect()? {
+        Some(c) => Some(Arc::new(
+            ConnectClient::new(&c.url, c.basic_auth).map_err(Error::Connect)?,
+        )),
+        None => None,
+    };
 
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::channel(EVENT_BUFFER);
@@ -62,6 +69,7 @@ pub fn spawn(profile: &Profile) -> Result<Worker, Error> {
         base,
         metadata,
         registry,
+        connect,
         decoders,
         producer: Arc::new(OnceLock::new()),
         admin: Arc::new(OnceLock::new()),
@@ -111,6 +119,7 @@ struct Context {
     metadata: Arc<BaseConsumer>,
     groups: Arc<Groups>,
     registry: Option<Arc<Registry>>,
+    connect: Option<Arc<ConnectClient>>,
     decoders: Decoders,
     auth: Auth,
     /// Created on the first write, so read-only sessions never open one.
@@ -179,6 +188,11 @@ impl Context {
         })
     }
 
+    /// The profile's Kafka Connect cluster, or why there is none.
+    fn connect(&self) -> Result<Arc<ConnectClient>, String> {
+        self.connect.clone().ok_or_else(|| NO_CONNECT.to_owned())
+    }
+
     /// Runs blocking `work` off the async threads and reports its result.
     fn blocking<T: Send + 'static>(
         &self,
@@ -216,6 +230,8 @@ impl Context {
         self.read_only
     }
 }
+
+const NO_CONNECT: &str = "this profile has no Kafka Connect: set connect = { url = \"...\" } in its config, or pass --connect";
 
 const READ_ONLY: &str =
     "this profile is read-only; set read_only = false in its config to allow changes";
@@ -548,6 +564,42 @@ async fn run(ctx: Context, mut commands: mpsc::UnboundedReceiver<Command>) {
                         subject,
                         id,
                         version,
+                    },
+                );
+            }
+            Command::ListConnectors => ctx.with_admin(
+                Operation::ListConnectors,
+                move |ctx| async move { ctx.connect()?.list().await },
+                Event::Connectors,
+            ),
+            Command::DescribeConnector(name) => ctx.with_admin(
+                Operation::DescribeConnector,
+                move |ctx| async move { ctx.connect()?.describe(&name).await },
+                Event::ConnectorDetail,
+            ),
+            Command::PlanConnectorAction { connector, action } => ctx.with_admin(
+                Operation::PlanConnectorAction,
+                move |ctx| async move { ctx.connect()?.plan(&connector, action).await },
+                Event::ConnectorPlan,
+            ),
+            Command::ApplyConnectorPlan {
+                connector,
+                action,
+                steps,
+            } => {
+                if ctx.refuse_if_read_only(Operation::ApplyConnectorPlan) {
+                    continue;
+                }
+                ctx.with_admin(
+                    Operation::ApplyConnectorPlan,
+                    move |ctx| async move {
+                        let steps = ctx.connect()?.apply(&connector, &steps).await?;
+                        Ok((connector, steps))
+                    },
+                    move |(connector, steps)| Event::ConnectorChanged {
+                        connector,
+                        action,
+                        steps,
                     },
                 );
             }
