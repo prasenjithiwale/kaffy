@@ -22,6 +22,8 @@ write shows a preview and waits for you to confirm. One static binary for Linux 
   exactly what will change first. Profiles are read-only unless you say otherwise.
 - **Kafka Connect:** every connector's state and tasks, the error that failed a task, its config with
   secrets hidden, and the consumer group a sink reads with; pause, resume and restart connectors or single tasks.
+- **Governance (Ranger, Atlas, Solr):** who can access a topic, its tags, owner and lineage, and who was
+  allowed or refused lately, on one read-only screen.
 - **Schemas and brokers:** browse subjects, diff versions, edit with a compatibility check; see broker
   health and every offline or under-replicated partition.
 - **Clusters:** plaintext, SSL/mTLS, SASL (PLAIN, SCRAM), Confluent Cloud and Amazon MSK with IAM. Passwords
@@ -60,6 +62,8 @@ Things kaffy doesn't do yet, so you know before you try:
   line) and 7.9.1 (Kafka 3.9) in ZooKeeper mode, and Kafka 4.3.1 in KRaft mode (Homebrew). CI runs it against
   the two ZooKeeper brokers and Apache Kafka 3.9.1 in KRaft mode. Other versions probably work but aren't tested;
   brokers older than 0.10 are not supported. Kafka 4.0 removed ZooKeeper mode, so 4.x clusters are always KRaft.
+- **Ranger, Atlas and Solr:** read-only, with basic auth or none. Kerberos (SPNEGO) and Knox logins to these
+  services aren't supported, even on a profile that uses Kerberos for Kafka. Tag-based Ranger policies aren't shown.
 - **Messages are held in memory:** up to 5,000 per topic view, starting from the last 100 per partition by
   default. Older data is read a page at a time (see below); export writes the messages loaded and shown.
 - **Payload formats:** JSON, text, Avro, JSON Schema and Protobuf; anything else is shown as a hex dump.
@@ -271,7 +275,7 @@ quit = []                    # unbound; ctrl-c always quits
 | Screen | Keys |
 |---|---|
 | everywhere | `↑↓`/`jk` move, `PgUp`/`PgDn`/`Ctrl-u`/`Ctrl-d` page, `g`/`G` top/bottom, `esc` back (clears an active filter first), `?` help, `q`/`Ctrl-c` quit |
-| topics | `⏎` open, `/` filter, `r` refresh, `c` config, `n` new topic, `D` delete topic, `T` delete records |
+| topics | `⏎` open, `/` filter, `r` refresh, `c` config, `a` access (Ranger, Atlas), `n` new topic, `D` delete topic, `T` delete records |
 | messages | `⏎` detail, `space` pause/resume (next page when paged), `/` filter (see below), `b` from beginning, `e` from end, `o` seek to offset, `t` seek to time (`-15m`, `2026-10-13 09:30`, RFC 3339, epoch ms), `r` reload, `y`/`Y` copy value/key, `p` produce, `E` edit & produce, `K` tombstone, `X` replay, `x` export |
 | detail | `↑↓` scroll, `y`/`Y` copy value/key, `E` edit & produce, `K` tombstone |
 | topic config | `⏎` change a value, `u` reset to the inherited value |
@@ -281,6 +285,7 @@ quit = []                    # unbound; ctrl-c always quits
 | group detail | `R` reset offsets, `r` refresh |
 | brokers | `↑↓` move through problem partitions, `r` refresh |
 | connect | `⏎` open, `p` pause, `u` resume, `R` restart, `/` filter, `r` refresh |
+| access | `↑↓` rule, `PgUp`/`PgDn` scroll the audit, `r` refresh |
 | connector | `↑↓` task, `t` restart task, `p` pause, `u` resume, `R` restart, `c` consumer group, `PgUp`/`PgDn` scroll config |
 
 ### Message filter
@@ -349,6 +354,36 @@ call their secrets: the masking goes by name.
 
 Workers before Kafka 2.3 can't list connectors with their status in one request; kaffy then asks for each
 connector separately.
+
+## Access, lineage and audit
+
+Clusters secured with Apache Ranger and cataloged in Apache Atlas know more about a topic than Kafka does. Press
+`a` on a topic to see it in one place:
+
+- **Who can access it** (Ranger): every rule of the policies that cover the topic: users, groups and roles, what they
+  may do, and the policy it comes from. Overrides and denials are listed first and disabled policies last.
+- **Tags, owner, glossary terms and lineage** (Atlas): what feeds the topic and what reads from it, three steps each way.
+- **Recent access** (the audit Ranger's plugin writes to Solr): the latest 100 entries and how many were denied in all.
+
+```toml
+[profiles.corp]
+ranger = { url = "https://ranger.corp:6182", service = "cm_kafka", username = "kaffy", password_env = "KAFFY_RANGER_PASSWORD" }
+atlas = { url = "https://atlas.corp:31443", cluster = "cm", username = "kaffy", password_env = "KAFFY_ATLAS_PASSWORD" }
+ranger_audit = { solr_url = "http://solr.corp:8983/solr" }
+```
+
+Each is optional, and one that is down only affects its own panel. `service` is the Kafka service's name in Ranger;
+`cluster` is what follows the `@` in the qualified names of your topics in Atlas (`orders@cm`). `ranger_audit` takes the
+service from `ranger` unless it has its own `service`, and reads the collection `ranger_audits` unless `collection` says
+otherwise. All three accept `ca_location` (PEM) for a private CA. The Ranger user must be allowed to read the service's
+policies.
+
+Read the rules as what Ranger's policies say, not as a verdict: kaffy doesn't work out whether a given user gets in. It
+marks rules with conditions or a validity period as `conditional` without evaluating them, and doesn't show tag-based
+policies, Kafka's own ACLs or super users. kaffy never changes anything in these services.
+
+Tested against Apache Ranger 2.8 with its audit Solr (`dev/docker-compose.ranger.yml`) and Apache Atlas 2.3
+(the community `sburn/apache-atlas` image), not yet against a production Cloudera or Hortonworks cluster.
 
 ## Changing things
 
@@ -439,6 +474,10 @@ KAFFY_TEST_BOOTSTRAP=127.0.0.1:39092 cargo test -p kaffy-kafka --test local_brok
 docker compose -f dev/docker-compose.kerberos.yml up -d --build --wait
 export KRB5_CONFIG=$PWD/dev/kerberos/krb5.conf          # /etc/krb5.conf is never touched
 cargo test -p kaffy-kafka --features gssapi --test kerberos -- --ignored --test-threads=1
+
+# The access screen: Apache Ranger on 6080 and its audit Solr on 8983 (about 4 GB of images; slow to start)
+docker compose -f dev/docker-compose.ranger.yml up -d --wait
+cargo test -p kaffy-kafka --test governance -- --ignored reads_policies_and_audit
 
 # Schema Registry features: Kafka on 29092 and Confluent Schema Registry on 8081 in Docker
 docker compose -f dev/docker-compose.yml up -d --wait

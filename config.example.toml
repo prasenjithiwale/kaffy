@@ -60,6 +60,11 @@ bootstrap_servers = "broker-1.corp.example:9094,broker-2.corp.example:9094"
 security_protocol = "sasl_ssl"           # or sasl_plaintext
 sasl = { mechanism = "GSSAPI", principal = "kaffy@CORP.EXAMPLE", keytab = "~/.config/kaffy/kaffy.keytab" }
 tls = { ca_location = "/etc/ssl/certs/corp-ca.pem" }
+# For the access screen (a on a topic); each is optional. Who may access a topic, from Apache Ranger;
+# its tags, owner and lineage, from Apache Atlas; and the access audit Ranger keeps in Solr.
+ranger = { url = "https://ranger.corp.example:6182", service = "cm_kafka", username = "kaffy", password_env = "KAFFY_RANGER_PASSWORD", ca_location = "/etc/ssl/certs/corp-ca.pem" }
+atlas = { url = "https://atlas.corp.example:31443", cluster = "cm", username = "kaffy", password_env = "KAFFY_ATLAS_PASSWORD", ca_location = "/etc/ssl/certs/corp-ca.pem" }
+ranger_audit = { solr_url = "http://solr.corp.example:8983/solr" }
 
 # The same with the ticket from `kinit`, and brokers whose principals are kafka-prod/<host>@REALM.
 [profiles.kerberos-ticket]

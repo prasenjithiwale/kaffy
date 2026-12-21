@@ -608,7 +608,7 @@ fn connector(name: String, status: StatusResponse, info: InfoResponse) -> Connec
 }
 
 /// reqwest's top-level message ("error sending request") hides the cause.
-fn error_chain(error: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

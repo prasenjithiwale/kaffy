@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use crate::admin::{self, Admin};
 use crate::connect::ConnectClient;
 use crate::decoders::Decoders;
+use crate::governance::GovernanceClient;
 use crate::groups::Groups;
 use crate::kerberos;
 use crate::msk_iam::Auth;
@@ -65,6 +66,8 @@ pub fn spawn(profile: &Profile) -> Result<Worker, Error> {
         None => None,
     };
 
+    let governance = Arc::new(GovernanceClient::for_profile(profile)?);
+
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::channel(EVENT_BUFFER);
     let ctx = Context {
@@ -79,6 +82,7 @@ pub fn spawn(profile: &Profile) -> Result<Worker, Error> {
         metadata,
         registry,
         connect,
+        governance,
         decoders,
         producer: Arc::new(OnceLock::new()),
         admin: Arc::new(OnceLock::new()),
@@ -138,6 +142,7 @@ struct Context {
     groups: Arc<Groups>,
     registry: Option<Arc<Registry>>,
     connect: Option<Arc<ConnectClient>>,
+    governance: Arc<GovernanceClient>,
     decoders: Decoders,
     auth: Auth,
     /// Created on the first write, so read-only sessions never open one.
@@ -584,6 +589,14 @@ async fn run(ctx: Context, mut commands: mpsc::UnboundedReceiver<Command>) {
                         version,
                     },
                 );
+            }
+            Command::DescribeGovernance(topic) => {
+                let governance = ctx.governance.clone();
+                let events = ctx.events.clone();
+                tokio::spawn(async move {
+                    let answer = governance.describe(topic).await;
+                    let _ = events.send(Event::Governance(Box::new(answer))).await;
+                });
             }
             Command::ListConnectors => ctx.with_admin(
                 Operation::ListConnectors,

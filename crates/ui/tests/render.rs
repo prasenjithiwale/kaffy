@@ -431,3 +431,106 @@ fn connector_detail_shows_tasks_errors_and_hides_secrets() {
     assert!(screen.contains("POST /connectors/user-events-to-s3/tasks/1/restart"));
     assert!(screen.contains("✕ FAILED"));
 }
+
+fn governance_state(answer: kaffy_kafka::Governance) -> AppState {
+    let mut state = AppState::new("prod", true, true);
+    state.on_event(Event::Metadata {
+        brokers: 1,
+        topics: vec![TopicInfo {
+            name: "orders".to_owned(),
+            partitions: vec![],
+        }],
+    });
+    state.update(Action::ShowGovernance);
+    state.on_event(Event::Governance(Box::new(answer)));
+    state
+}
+
+#[test]
+fn governance_shows_rules_lineage_and_audit() {
+    use kaffy_kafka::{
+        AccessRule, AtlasTopic, AuditEntry, AuditLog, Classification, Governance, LineageNode,
+        RuleEffect,
+    };
+    let mut state = governance_state(Governance {
+        topic: "orders".to_owned(),
+        access: Some(Ok(vec![AccessRule {
+            effect: RuleEffect::Deny,
+            users: vec![],
+            groups: vec!["contractors".to_owned()],
+            roles: vec!["guest".to_owned()],
+            accesses: vec!["publish".to_owned()],
+            policy_id: 12,
+            policy: "orders owners".to_owned(),
+            topics: "orders*".to_owned(),
+            enabled: true,
+            conditional: true,
+            overrides: false,
+        }])),
+        atlas: Some(Ok(Some(AtlasTopic {
+            qualified_name: "orders@cm".to_owned(),
+            owner: Some("sales".to_owned()),
+            description: None,
+            classifications: vec![Classification {
+                name: "PII".to_owned(),
+                propagated: true,
+            }],
+            terms: vec![],
+            upstream: vec![LineageNode {
+                name: "ingest".to_owned(),
+                kind: "spark_process".to_owned(),
+                distance: 1,
+            }],
+            downstream: vec![],
+            lineage_error: None,
+        }))),
+        audit: Some(Ok(AuditLog {
+            entries: vec![AuditEntry {
+                time_ms: 1_700_000_000_000,
+                user: "temp-lee".to_owned(),
+                access: "consume".to_owned(),
+                allowed: false,
+                client_ip: "10.0.0.9".to_owned(),
+                policy_id: None,
+            }],
+            total: 31,
+            denied: 3,
+        })),
+    });
+    let screen = draw_sized(&mut state, 130, 30);
+    for text in [
+        "PII (inherited)",
+        "← ingest (spark_process)",
+        "nothing recorded",
+        "✕ deny",
+        "group contractors, role guest",
+        "conditional",
+        "tag-based policies may also apply",
+        "✕ denied",
+        "temp-lee",
+        "3 denied",
+        "no policy",
+    ] {
+        assert!(screen.contains(text), "{text:?} missing:\n{screen}");
+    }
+}
+
+#[test]
+fn governance_parts_fail_on_their_own() {
+    let mut state = governance_state(kaffy_kafka::Governance {
+        topic: "orders".to_owned(),
+        access: Some(Ok(vec![])),
+        atlas: Some(Err("atlas: connection refused".to_owned())),
+        audit: None,
+    });
+    let screen = draw_sized(&mut state, 130, 30);
+    for text in [
+        "✗ atlas: connection refused",
+        "No policy covers this topic",
+        "Not configured · add ranger_audit",
+    ] {
+        assert!(screen.contains(text), "{text:?} missing:\n{screen}");
+    }
+    // Small terminals must not panic.
+    draw_sized(&mut state, 30, 8);
+}

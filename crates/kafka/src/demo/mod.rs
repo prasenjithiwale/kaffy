@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod connect;
+mod governance;
 mod ops;
 
 const PARTITIONS: i32 = 3;
@@ -317,6 +318,10 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, events: mpsc::Sende
                     Err(e) => failed(Operation::RegisterSchema, e),
                 };
                 let _ = events.send(event).await;
+            }
+            Command::DescribeGovernance(topic) => {
+                let answer = governance::describe(&topic, now_ms());
+                let _ = events.send(Event::Governance(Box::new(answer))).await;
             }
             Command::ListConnectors => {
                 let _ = events.send(Event::Connectors(connect.list())).await;

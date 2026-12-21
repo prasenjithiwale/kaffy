@@ -105,6 +105,12 @@ pub struct Profile {
     pub schema_registry: Option<SchemaRegistry>,
     /// Kafka Connect REST API, for the connectors tab.
     pub connect: Option<KafkaConnect>,
+    /// Apache Ranger, for who may access a topic.
+    pub ranger: Option<Ranger>,
+    /// Apache Atlas, for a topic's owner, classifications and lineage.
+    pub atlas: Option<Atlas>,
+    /// The Solr collection Ranger writes its access audit to.
+    pub ranger_audit: Option<RangerAudit>,
     /// Raw librdkafka properties, applied last so they can override anything above.
     #[serde(default)]
     pub librdkafka: BTreeMap<String, String>,
@@ -176,9 +182,11 @@ impl std::fmt::Display for NameFilter {
     }
 }
 
+/// Whether a pattern with `*` and `?` matches the whole name.
+///
 /// Case-sensitive, like Kafka names. `*` backtracks to the last star only,
 /// which is enough for globs and stays linear in practice.
-fn glob(pattern: &str, name: &str) -> bool {
+pub fn glob(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     let (mut pi, mut ni) = (0, 0);
@@ -350,6 +358,57 @@ pub struct ResolvedConnect {
     pub basic_auth: Option<(String, String)>,
 }
 
+/// Apache Ranger's admin server (REST API v2).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ranger {
+    /// Such as `https://ranger.corp:6182`.
+    pub url: String,
+    /// The name of this cluster's Kafka service in Ranger, e.g. `cm_kafka`.
+    pub service: String,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    /// CA certificate (PEM) to trust besides the system's.
+    pub ca_location: Option<PathBuf>,
+}
+
+/// Apache Atlas (REST API v2).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Atlas {
+    /// Such as `https://atlas.corp:31443`.
+    pub url: String,
+    /// The metadata namespace: what follows the `@` in the qualified name of
+    /// this cluster's topics (`orders@cm`).
+    pub cluster: String,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub ca_location: Option<PathBuf>,
+}
+
+/// Where Ranger's plugins write their access audit.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangerAudit {
+    /// Solr's base URL, such as `http://solr.corp:8983/solr`.
+    pub solr_url: String,
+    /// `ranger_audits` unless set.
+    pub collection: Option<String>,
+    /// The Kafka service in Ranger; defaults to the one in `ranger`.
+    pub service: Option<String>,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub ca_location: Option<PathBuf>,
+}
+
+/// One of the governance services, with its secret resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestEndpoint {
+    pub url: String,
+    pub basic_auth: Option<(String, String)>,
+    pub ca_location: Option<PathBuf>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -502,6 +561,9 @@ impl Profile {
             prod: false,
             schema_registry: None,
             connect: None,
+            ranger: None,
+            atlas: None,
+            ranger_audit: None,
             librdkafka: BTreeMap::new(),
             protobuf: Vec::new(),
             topics: NameFilter::default(),
@@ -571,6 +633,29 @@ impl Profile {
                     "connect needs both username and password_env, or neither",
                 ));
             }
+        }
+        let auths = [
+            self.ranger
+                .as_ref()
+                .map(|r| ("ranger", &r.username, &r.password_env)),
+            self.atlas
+                .as_ref()
+                .map(|a| ("atlas", &a.username, &a.password_env)),
+            self.ranger_audit
+                .as_ref()
+                .map(|s| ("ranger_audit", &s.username, &s.password_env)),
+        ];
+        for (section, username, password_env) in auths.into_iter().flatten() {
+            if username.is_some() != password_env.is_some() {
+                return Err(invalid(&format!(
+                    "{section} needs both username and password_env, or neither"
+                )));
+            }
+        }
+        if self.ranger_audit.is_some() && self.audit_service().is_none() {
+            return Err(invalid(
+                "ranger_audit needs service (the Kafka service's name in Ranger), or a ranger section with one",
+            ));
         }
         Ok(())
     }
@@ -680,6 +765,53 @@ impl Profile {
             url: connect.url.trim_end_matches('/').to_owned(),
             basic_auth,
         }))
+    }
+
+    pub fn resolved_ranger(&self) -> Result<Option<RestEndpoint>, ConfigError> {
+        self.ranger
+            .as_ref()
+            .map(|r| self.endpoint(&r.url, &r.username, &r.password_env, &r.ca_location))
+            .transpose()
+    }
+
+    pub fn resolved_atlas(&self) -> Result<Option<RestEndpoint>, ConfigError> {
+        self.atlas
+            .as_ref()
+            .map(|a| self.endpoint(&a.url, &a.username, &a.password_env, &a.ca_location))
+            .transpose()
+    }
+
+    pub fn resolved_ranger_audit(&self) -> Result<Option<RestEndpoint>, ConfigError> {
+        self.ranger_audit
+            .as_ref()
+            .map(|s| self.endpoint(&s.solr_url, &s.username, &s.password_env, &s.ca_location))
+            .transpose()
+    }
+
+    /// The Ranger service whose audit entries belong to this cluster.
+    pub fn audit_service(&self) -> Option<&str> {
+        self.ranger_audit
+            .as_ref()
+            .and_then(|a| a.service.as_deref())
+            .or_else(|| self.ranger.as_ref().map(|r| r.service.as_str()))
+    }
+
+    fn endpoint(
+        &self,
+        url: &str,
+        username: &Option<String>,
+        password_env: &Option<String>,
+        ca_location: &Option<PathBuf>,
+    ) -> Result<RestEndpoint, ConfigError> {
+        let basic_auth = match (username, password_env) {
+            (Some(user), Some(var)) => Some((user.clone(), self.env_secret(var)?)),
+            _ => None,
+        };
+        Ok(RestEndpoint {
+            url: url.trim_end_matches('/').to_owned(),
+            basic_auth,
+            ca_location: ca_location.as_deref().map(expand_home),
+        })
     }
 
     fn env_secret(&self, var: &str) -> Result<String, ConfigError> {
@@ -999,6 +1131,48 @@ security_protocol = "sasl_plaintext"
         assert_eq!(get(&props, "sasl.username"), Some("u"));
         assert_eq!(get(&props, "sasl.password"), Some("pw"));
         assert_eq!(get(&props, "sasl.kerberos.min.time.before.relogin"), None);
+    }
+
+    #[test]
+    fn governance_services_resolve_and_are_checked() {
+        let parse = |body: &str| {
+            Config::from_toml_str(&format!("[profiles.g]\nbootstrap_servers = \"b\"\n{body}"))
+                .unwrap()
+                .profile(None)
+                .unwrap()
+                .clone()
+        };
+        // SAFETY: set before use here; other tests use their own variable names.
+        unsafe { std::env::set_var("KAFFY_TEST_RANGER_PW", "pw") };
+        let profile = parse(
+            "ranger = { url = \"https://r:6182/\", service = \"cm_kafka\", username = \"u\", password_env = \"KAFFY_TEST_RANGER_PW\", ca_location = \"/ca.pem\" }\n\
+             ranger_audit = { solr_url = \"http://s:8983/solr\" }\n",
+        );
+        profile.validate().unwrap();
+        assert_eq!(
+            profile.resolved_ranger().unwrap(),
+            Some(RestEndpoint {
+                url: "https://r:6182".to_owned(),
+                basic_auth: Some(("u".to_owned(), "pw".to_owned())),
+                ca_location: Some(PathBuf::from("/ca.pem")),
+            })
+        );
+        assert_eq!(profile.audit_service(), Some("cm_kafka"), "from ranger");
+        assert_eq!(profile.resolved_atlas().unwrap(), None);
+
+        for (body, expected) in [
+            (
+                "ranger_audit = { solr_url = \"http://s\" }",
+                "ranger_audit needs service",
+            ),
+            (
+                "atlas = { url = \"http://a\", cluster = \"cm\", username = \"u\" }",
+                "atlas needs both username and password_env",
+            ),
+        ] {
+            let message = invalid_message(&parse(body));
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]

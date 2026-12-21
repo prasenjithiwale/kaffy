@@ -10,6 +10,7 @@ mod cluster;
 mod connect;
 mod decoders;
 mod demo;
+mod governance;
 mod group_offsets;
 mod groups;
 mod kerberos;
@@ -27,6 +28,10 @@ pub use connect::{
     ConnectorAction, ConnectorKind, ConnectorPlan, is_sensitive,
 };
 pub use demo::spawn_demo;
+pub use governance::{
+    AccessRule, AtlasTopic, AuditEntry, AuditLog, Classification, Governance, LineageNode,
+    RuleEffect,
+};
 pub use kaffy_schema::{Compatibility, Decoded, SchemaType, SubjectSchema};
 
 /// Capacity of the event channel. When the UI falls behind, the consumer task
@@ -45,6 +50,8 @@ pub enum Error {
     Protobuf(String),
     #[error("{0}")]
     Connect(String),
+    #[error("{0}")]
+    Governance(String),
     #[error("{0}")]
     Auth(String),
 }
@@ -154,6 +161,9 @@ pub enum Command {
         schema_type: SchemaType,
         schema: String,
     },
+    /// Who may access a topic, its metadata and its access audit, from Ranger,
+    /// Atlas and Solr; answered with [`Event::Governance`]. Changes nothing.
+    DescribeGovernance(String),
     /// Every Kafka Connect connector with its status; answered with [`Event::Connectors`].
     ListConnectors,
     /// One connector, with the topics it uses; answered with [`Event::ConnectorDetail`].
@@ -437,6 +447,8 @@ pub enum Event {
         id: u32,
         version: i32,
     },
+    /// Boxed: much larger than the other events.
+    Governance(Box<Governance>),
     Connectors(ConnectCluster),
     ConnectorDetail(Connector),
     ConnectorPlan(ConnectorPlan),

@@ -156,6 +156,21 @@ async fn main() {
     act(&mut worker, &mut state, &[Action::Bottom]).await;
     screens.push(("connector", draw(&mut state)));
 
+    // Who can access `orders`: Ranger, Atlas and the audit.
+    act(
+        &mut worker,
+        &mut state,
+        &[
+            Action::ShowTopics,
+            Action::Top,
+            Action::Down,
+            Action::ShowGovernance,
+        ],
+    )
+    .await;
+    settle(&mut worker, &mut state, 300).await;
+    screens.push(("governance", draw(&mut state)));
+
     act(
         &mut worker,
         &mut state,

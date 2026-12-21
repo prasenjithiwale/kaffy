@@ -50,6 +50,7 @@ const REFRESHABLE: &[Screen] = &[
     Schemas,
     SchemaDetail,
     TopicConfig,
+    Governance,
     Brokers,
     Connectors,
     ConnectorDetail,
@@ -133,6 +134,16 @@ pub static COMMANDS: &[CommandDef] = &[
         true,
         true,
         Action::ShowConfig
+    ),
+    cmd!(
+        "governance",
+        "access",
+        "Show who can access the topic, its lineage and audit",
+        Scope::On(&[Topics]),
+        ["a"],
+        true,
+        true,
+        Action::ShowGovernance
     ),
     cmd!(
         "new-topic",
@@ -562,6 +573,7 @@ mod tests {
             Groups,
             GroupDetail,
             TopicConfig,
+            Governance,
             Schemas,
             SchemaDetail,
             Brokers,

@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use kaffy_config::NameFilter;
 use kaffy_kafka::{
-    Command, ConfigEntry, ConfigSource, ConnectState, ConnectorAction, Event, NewTopic, Operation,
-    ProduceRequest, Record, RecordFilter, ReplayEnd, ResetTarget, StartAt, TopicInfo,
+    AccessRule, AuditLog, Command, ConfigEntry, ConfigSource, ConnectState, ConnectorAction, Event,
+    Governance, NewTopic, Operation, ProduceRequest, Record, RecordFilter, ReplayEnd, ResetTarget,
+    StartAt, TopicInfo,
 };
 use kaffy_schema::Rendered;
 use ratatui::widgets::TableState;
@@ -46,6 +47,7 @@ pub enum Screen {
     Groups,
     GroupDetail,
     TopicConfig,
+    Governance,
     Schemas,
     SchemaDetail,
     Brokers,
@@ -138,6 +140,17 @@ pub struct TopicConfigView {
     pub table: TableState,
 }
 
+/// Who may use a topic, its metadata and its access audit.
+#[derive(Debug, Clone)]
+pub struct GovernanceView {
+    pub topic: String,
+    pub answer: Option<Governance>,
+    /// The access rules.
+    pub table: TableState,
+    /// First audit entry shown.
+    pub audit_offset: usize,
+}
+
 /// The template handed to `$EDITOR`, to tell an untouched new message from an edit.
 #[derive(Debug, Clone)]
 struct Editing {
@@ -207,6 +220,7 @@ pub enum Action {
     /// Delete records before a position.
     Truncate,
     ShowConfig,
+    ShowGovernance,
     /// Reset the selected config to its inherited value.
     ResetConfig,
     /// Produce a tombstone for the selected message's key.
@@ -497,6 +511,7 @@ pub struct AppState {
     pub groups: GroupsView,
     pub group_detail: Option<GroupDetailView>,
     pub topic_config: Option<TopicConfigView>,
+    pub governance: Option<GovernanceView>,
     pub schemas: SchemasView,
     pub subject: Option<SubjectView>,
     pub brokers: BrokersView,
@@ -510,6 +525,19 @@ pub struct AppState {
     editing: Option<Editing>,
     next_session: u64,
     next_request: u64,
+}
+
+impl GovernanceView {
+    pub fn rules(&self) -> &[AccessRule] {
+        match self.answer.as_ref().and_then(|a| a.access.as_ref()) {
+            Some(Ok(rules)) => rules,
+            _ => &[],
+        }
+    }
+
+    pub fn audit(&self) -> Option<&AuditLog> {
+        self.answer.as_ref()?.audit.as_ref()?.as_ref().ok()
+    }
 }
 
 impl AppState {
@@ -532,6 +560,7 @@ impl AppState {
             groups: GroupsView::default(),
             group_detail: None,
             topic_config: None,
+            governance: None,
             schemas: SchemasView::default(),
             subject: None,
             brokers: BrokersView::default(),
@@ -807,6 +836,16 @@ impl AppState {
                     view.table.select(Some(selected.min(len.saturating_sub(1))));
                 }
             }
+            Event::Governance(answer) => {
+                if let Some(view) = self.governance.as_mut().filter(|v| v.topic == answer.topic) {
+                    let selected = view.table.selected().unwrap_or(0);
+                    view.answer = Some(*answer);
+                    let rules = view.rules().len();
+                    view.table
+                        .select(Some(selected.min(rules.saturating_sub(1))));
+                    view.audit_offset = 0;
+                }
+            }
             Event::TopicConfigAltered { topic, changed } => {
                 self.close_pending(Operation::AlterTopicConfig);
                 self.flash_info(format!("changed {changed} setting(s) of {topic}"));
@@ -1020,6 +1059,7 @@ impl AppState {
                 Screen::Groups => self.update_groups(action),
                 Screen::GroupDetail => self.update_group_detail(action),
                 Screen::TopicConfig => self.update_topic_config(action),
+                Screen::Governance => self.update_governance(action),
                 Screen::Schemas => self.update_schemas(action),
                 Screen::SchemaDetail => self.update_subject(action),
                 Screen::Brokers => self.update_brokers(action),
@@ -1027,6 +1067,35 @@ impl AppState {
                 Screen::ConnectorDetail => self.update_connector(action),
             },
         }
+    }
+
+    fn update_governance(&mut self, action: Action) -> Option<Effect> {
+        let view = self.governance.as_mut()?;
+        let len = view.rules().len();
+        let last_audit = view
+            .audit()
+            .map_or(0, |a| a.entries.len().saturating_sub(1));
+        let selected = view.table.selected().unwrap_or(0);
+        let mut select = |i: usize| view.table.select(Some(i.min(len.saturating_sub(1))));
+        match action {
+            Action::Up => select(selected.saturating_sub(1)),
+            Action::Down => select(selected + 1),
+            Action::Top => select(0),
+            Action::Bottom => select(len),
+            Action::PageUp => view.audit_offset = view.audit_offset.saturating_sub(10),
+            Action::PageDown => view.audit_offset = (view.audit_offset + 10).min(last_audit),
+            Action::Refresh => {
+                return Some(Effect::Kafka(Command::DescribeGovernance(
+                    view.topic.clone(),
+                )));
+            }
+            Action::Back => {
+                self.governance = None;
+                self.screen = Screen::Topics;
+            }
+            _ => {}
+        }
+        None
     }
 
     fn update_topic_config(&mut self, action: Action) -> Option<Effect> {
@@ -1048,6 +1117,7 @@ impl AppState {
             }
             Action::Back => {
                 self.topic_config = None;
+                self.governance = None;
                 self.screen = Screen::Topics;
             }
             Action::Open => {
@@ -1105,6 +1175,7 @@ impl AppState {
             Screen::Groups
             | Screen::GroupDetail
             | Screen::TopicConfig
+            | Screen::Governance
             | Screen::Schemas
             | Screen::SchemaDetail
             | Screen::Brokers
@@ -1112,6 +1183,7 @@ impl AppState {
             | Screen::ConnectorDetail => {
                 self.group_detail = None;
                 self.topic_config = None;
+                self.governance = None;
                 self.subject = None;
                 self.connector = None;
                 self.screen = Screen::Topics;
@@ -1127,6 +1199,7 @@ impl AppState {
             Screen::Topics
             | Screen::GroupDetail
             | Screen::TopicConfig
+            | Screen::Governance
             | Screen::Schemas
             | Screen::SchemaDetail
             | Screen::Brokers
@@ -1134,6 +1207,7 @@ impl AppState {
             | Screen::ConnectorDetail => None,
         };
         self.topic_config = None;
+        self.governance = None;
         self.subject = None;
         self.connector = None;
         self.screen = Screen::Groups;
@@ -1189,6 +1263,7 @@ impl AppState {
             _ => None,
         };
         self.topic_config = None;
+        self.governance = None;
         self.group_detail = None;
         self.subject = None;
         self.connector = None;
@@ -1228,6 +1303,7 @@ impl AppState {
             _ => None,
         };
         self.topic_config = None;
+        self.governance = None;
         self.group_detail = None;
         self.subject = None;
         self.connector = None;
@@ -1273,6 +1349,7 @@ impl AppState {
             _ => None,
         };
         self.topic_config = None;
+        self.governance = None;
         self.group_detail = None;
         self.subject = None;
         self.connector = None;
@@ -1382,6 +1459,7 @@ impl AppState {
             _ => None,
         };
         self.topic_config = None;
+        self.governance = None;
         self.group_detail = None;
         self.subject = None;
         self.connector = None;
@@ -2167,6 +2245,17 @@ impl AppState {
                 });
                 self.screen = Screen::TopicConfig;
                 return Some(Effect::Kafka(Command::DescribeTopicConfig(topic)));
+            }
+            Action::ShowGovernance => {
+                let topic = self.visible_topics().get(selected)?.name.clone();
+                self.governance = Some(GovernanceView {
+                    topic: topic.clone(),
+                    answer: None,
+                    table: TableState::default().with_selected(0),
+                    audit_offset: 0,
+                });
+                self.screen = Screen::Governance;
+                return Some(Effect::Kafka(Command::DescribeGovernance(topic)));
             }
             _ => {}
         }
@@ -4140,5 +4229,49 @@ mod tests {
         state.on_event(Event::ConnectorDetail(cdc));
         assert_eq!(state.update(Action::ConnectorGroup), None);
         assert!(state.flash.as_ref().unwrap().text.contains("only sinks"));
+    }
+
+    #[test]
+    fn governance_opens_for_the_selected_topic_and_ignores_other_answers() {
+        let answer = |topic: &str| {
+            Event::Governance(Box::new(Governance {
+                topic: topic.to_owned(),
+                access: None,
+                atlas: None,
+                audit: None,
+            }))
+        };
+        // Reading is fine on a read-only profile.
+        let mut state = AppState::new("p", true, false);
+        state.on_event(Event::Metadata {
+            brokers: 1,
+            topics: vec![TopicInfo {
+                name: "orders".into(),
+                partitions: vec![],
+            }],
+        });
+        assert_eq!(
+            state.update(Action::ShowGovernance),
+            Some(Effect::Kafka(Command::DescribeGovernance("orders".into())))
+        );
+        assert_eq!(state.screen, Screen::Governance);
+        state.on_event(answer("payments"));
+        assert!(
+            state.governance.as_ref().unwrap().answer.is_none(),
+            "late answer"
+        );
+        state.on_event(answer("orders"));
+        assert!(state.governance.as_ref().unwrap().answer.is_some());
+        // Nothing to move through; must not panic.
+        for action in [
+            Action::Down,
+            Action::Bottom,
+            Action::PageDown,
+            Action::PageUp,
+        ] {
+            state.update(action);
+        }
+        state.update(Action::ShowGroups);
+        assert!(state.governance.is_none());
     }
 }

@@ -3,6 +3,7 @@ mod config;
 mod connect;
 mod detail;
 mod dialog;
+mod governance;
 mod groups;
 mod kit;
 mod messages;
@@ -36,6 +37,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         Screen::Groups => groups::render_list(frame, body, state),
         Screen::GroupDetail => groups::render_detail(frame, body, state),
         Screen::TopicConfig => config::render(frame, body, state),
+        Screen::Governance => governance::render(frame, body, state),
         Screen::Schemas => schemas::render_list(frame, body, state),
         Screen::SchemaDetail => schemas::render_subject(frame, body, state),
         Screen::Brokers => brokers::render(frame, body, state),
@@ -82,7 +84,11 @@ const TABS: [(&str, &str); 5] = [
 
 fn active_tab(screen: Screen) -> &'static str {
     match screen {
-        Screen::Topics | Screen::Messages | Screen::Detail | Screen::TopicConfig => "1",
+        Screen::Topics
+        | Screen::Messages
+        | Screen::Detail
+        | Screen::TopicConfig
+        | Screen::Governance => "1",
         Screen::Groups | Screen::GroupDetail => "2",
         Screen::Schemas | Screen::SchemaDetail => "3",
         Screen::Brokers => "4",
