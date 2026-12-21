@@ -2,7 +2,7 @@
 #
 #   docker compose -f dev/docker-compose.kerberos.yml up -d --build --wait
 #   export KRB5_CONFIG=$PWD/dev/kerberos/krb5.conf
-#   cargo test -p kaffy-kafka --features gssapi --test kerberos -- --ignored
+#   cargo test -p kaffy-kafka --features gssapi --test kerberos -- --ignored --test-threads=1
 #
 # Realm KAFFY.TEST. Client principal kaffy@KAFFY.TEST (password kaffy-secret, keytab
 # dev/kerberos/state/kaffy.keytab). The broker's principal is kafka/localhost@KAFFY.TEST, so

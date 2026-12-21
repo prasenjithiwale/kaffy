@@ -168,6 +168,9 @@ sasl = { mechanism = "GSSAPI", service_name = "kafka" }   # service_name is opti
   and says so again if the ticket runs out while kaffy is open (new tickets are picked up on the next connection).
 - Kerberos names hosts, so use the brokers' fully qualified names that match their principals in
   `bootstrap_servers`, and make sure `krb5.conf` (or `$KRB5_CONFIG`) knows the realm.
+- **Red Hat, CentOS and other systems with keyring tickets:** the static Linux release can't read tickets kept in
+  the kernel keyring (`klist` shows `KEYRING:...`). Use a file instead, for `kinit` and kaffy alike:
+  `export KRB5CCNAME=FILE:/tmp/krb5cc_$(id -u)`. This applies to keytab logins too.
 - If the broker rejects the ticket (wrong service name, host not in the KDC), kaffy shows librdkafka's generic
   "broker transport failure" and keeps retrying. Check `klist`, `service_name` and the host names first.
 - Kerberos needs a build that has it. The release binaries do: on Linux they include Cyrus SASL and MIT krb5
