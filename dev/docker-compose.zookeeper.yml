@@ -1,0 +1,73 @@
+# ZooKeeper-mode Kafka brokers, to check kaffy against clusters that predate KRaft.
+#
+#   docker compose -f dev/docker-compose.zookeeper.yml up -d --wait
+#   KAFFY_TEST_BOOTSTRAP=localhost:39082 cargo test -p kaffy-kafka --test local_broker -- --ignored   # Kafka 2.8
+#   KAFFY_TEST_BOOTSTRAP=localhost:39092 cargo test -p kaffy-kafka --test local_broker -- --ignored   # Kafka 3.9
+#   cargo run -- --bootstrap localhost:39082
+#
+# One ZooKeeper serves both brokers (each in its own chroot). To run only one broker, name it:
+# `up -d --wait zookeeper kafka-2-8`. The ports avoid the other dev stacks (9092, 29092, 8081, 8083).
+# Confluent Platform 6.2 ships Kafka 2.8 and is amd64 only, so on Apple Silicon it runs under emulation.
+# Nothing is persisted: `down` removes the data.
+
+name: kaffy-dev-zk
+
+x-broker: &broker
+  depends_on:
+    zookeeper:
+      condition: service_healthy
+  environment: &broker-env
+    KAFKA_BROKER_ID: 1
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.9.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      KAFKA_HEAP_OPTS: -Xmx256m -Xms128m
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep -q imok"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  # Kafka 2.8 (Confluent Platform 6.2)
+  kafka-2-8:
+    <<: *broker
+    image: confluentinc/cp-kafka:6.2.15
+    platform: linux/amd64
+    ports: ["39082:39082"]
+    environment:
+      <<: *broker-env
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181/kafka28
+      KAFKA_LISTENERS: PLAINTEXT://:39082
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:39082
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:39082 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 20s
+      retries: 40
+
+  # Kafka 3.9 (Confluent Platform 7.9), the last release line that supports ZooKeeper
+  kafka-3-9:
+    <<: *broker
+    image: confluentinc/cp-kafka:7.9.1
+    ports: ["39092:39092"]
+    environment:
+      <<: *broker-env
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181/kafka39
+      KAFKA_LISTENERS: PLAINTEXT://:39092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:39092
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:39092 --list >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 10s
+      retries: 40

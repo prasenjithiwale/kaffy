@@ -33,6 +33,11 @@ jobs:
         # #ifdef on a macro that is always defined). Headers only: nothing links it.
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libcurl4-openssl-dev
 
+      - name: Start ZooKeeper-mode brokers
+        # Kafka 2.8 and 3.9 with ZooKeeper (dev/docker-compose.zookeeper.yml). They boot while the
+        # build runs; the steps at the end wait for them. Ports 39082 and 39092.
+        run: docker compose -f dev/docker-compose.zookeeper.yml up -d
+
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -52,3 +57,17 @@ jobs:
           echo "::error::Kafka did not start"; exit 1
       - name: Broker tests
         run: cargo test -p kaffy-kafka --test local_broker --locked -- --ignored
+
+      - name: Wait for the ZooKeeper-mode brokers
+        run: docker compose -f dev/docker-compose.zookeeper.yml up -d --wait
+      - name: Broker tests (Kafka 2.8, ZooKeeper)
+        run: cargo test -p kaffy-kafka --test local_broker --locked -- --ignored
+        env:
+          KAFFY_TEST_BOOTSTRAP: 127.0.0.1:39082
+      - name: Broker tests (Kafka 3.9, ZooKeeper)
+        run: cargo test -p kaffy-kafka --test local_broker --locked -- --ignored
+        env:
+          KAFFY_TEST_BOOTSTRAP: 127.0.0.1:39092
+      - name: ZooKeeper-mode broker logs
+        if: failure()
+        run: docker compose -f dev/docker-compose.zookeeper.yml logs --tail 80

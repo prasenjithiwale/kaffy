@@ -169,9 +169,10 @@ fn render_summary(frame: &mut Frame, area: Rect, cluster: &ClusterInfo, problems
         Some(id) => vec![Span::raw(format!("broker {id}"))],
         None => vec![Span::styled("unknown", theme::warning())],
     };
-    // KRaft brokers name one of themselves, which forwards to the controller quorum.
+    // With ZooKeeper this is the active controller. KRaft brokers name one of themselves,
+    // which forwards to the controller quorum. The metadata doesn't say which mode it is.
     controller.push(Span::styled(
-        "   as reported to clients; on KRaft, the broker that forwards to the controller quorum",
+        "   as reported to clients: the active controller with ZooKeeper, a forwarding broker on KRaft",
         theme::dim(),
     ));
     let offline = cluster

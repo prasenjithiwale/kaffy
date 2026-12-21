@@ -54,6 +54,11 @@ Things kaffy doesn't do yet, so you know before you try:
   management APIs (environments, API keys, cluster settings). Connect is read through its REST API, so
   Confluent Cloud's fully managed connectors and MSK Connect, which have their own APIs, aren't shown.
   kaffy doesn't create, delete or reconfigure connectors.
+- **Kafka versions:** kaffy talks to brokers through librdkafka, which negotiates API versions, so it doesn't
+  need KRaft. The end-to-end suite has passed against these brokers: Confluent Platform 6.2.15 (the Kafka 2.8
+  line) and 7.9.1 (Kafka 3.9) in ZooKeeper mode, and Kafka 4.3.1 in KRaft mode (Homebrew). CI runs it against
+  the two ZooKeeper brokers and Apache Kafka 3.9.1 in KRaft mode. Other versions probably work but aren't tested;
+  brokers older than 0.10 are not supported. Kafka 4.0 removed ZooKeeper mode, so 4.x clusters are always KRaft.
 - **Messages are held in memory:** up to 5,000 per topic view, starting from the last 100 per partition by
   default. Older data is read a page at a time (see below); export writes the messages loaded and shown.
 - **Payload formats:** JSON, text, Avro, JSON Schema and Protobuf; anything else is shown as a hex dump.
@@ -267,8 +272,8 @@ and replicates, and every partition that needs attention: offline (no leader) or
 replicas that have fallen out of sync. A broker that replicas point at but the metadata leaves out is listed
 as likely down. The screen refreshes every 5 seconds.
 
-The controller shown is the one brokers report to clients. On KRaft clusters that is a broker that forwards
-requests to the controller quorum, not the quorum's active controller.
+The controller shown is the one brokers report to clients. With ZooKeeper that is the active controller. On
+KRaft clusters it is a broker that forwards requests to the controller quorum, not the quorum's active controller.
 
 ## Kafka Connect
 
@@ -376,6 +381,11 @@ cargo run -- --demo
 cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo test -p kaffy-kafka --test local_broker -- --ignored   # end-to-end, needs a broker on localhost:9092
+
+# Older Kafka and ZooKeeper mode: Kafka 2.8 on 39082 and Kafka 3.9 on 39092 (ZooKeeper-based)
+docker compose -f dev/docker-compose.zookeeper.yml up -d --wait
+KAFFY_TEST_BOOTSTRAP=127.0.0.1:39082 cargo test -p kaffy-kafka --test local_broker -- --ignored
+KAFFY_TEST_BOOTSTRAP=127.0.0.1:39092 cargo test -p kaffy-kafka --test local_broker -- --ignored
 
 # Schema Registry features: Kafka on 29092 and Confluent Schema Registry on 8081 in Docker
 docker compose -f dev/docker-compose.yml up -d --wait

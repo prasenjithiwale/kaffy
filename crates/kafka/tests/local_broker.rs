@@ -967,7 +967,10 @@ async fn describes_cluster_health() {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    assert!(cluster.cluster_id.is_some(), "KRaft clusters have an id");
+    assert!(
+        cluster.cluster_id.is_some(),
+        "brokers since Kafka 0.10.1 report a cluster id"
+    );
     let controller = cluster.controller.expect("controller id");
     assert!(!cluster.brokers.is_empty());
     let health = cluster.broker_health();
