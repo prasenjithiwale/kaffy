@@ -48,8 +48,9 @@ Things kaffy doesn't do yet, so you know before you try:
 
 - **No Windows build.** Linux (x86_64, arm64) and macOS only. The static Linux build should run under WSL2,
   but that is untested.
-- **Authentication:** SASL PLAIN, SCRAM-SHA-256/512, TLS client certificates and Amazon MSK IAM. Kerberos
-  (GSSAPI) and generic OAuth/OIDC (SASL/OAUTHBEARER outside MSK) aren't supported.
+- **Authentication:** SASL PLAIN, SCRAM-SHA-256/512, Kerberos (GSSAPI), TLS client certificates and Amazon
+  MSK IAM. Kerberos needs a build with Kerberos support (the release binaries have it; `cargo install` needs
+  `--features gssapi`, see [Kerberos](#kerberos)). Generic OAuth/OIDC (SASL/OAUTHBEARER outside MSK) isn't supported.
 - **Kafka, Schema Registry and Kafka Connect:** no ksqlDB, ACLs or quotas, and no Confluent Cloud or MSK
   management APIs (environments, API keys, cluster settings). Connect is read through its REST API, so
   Confluent Cloud's fully managed connectors and MSK Connect, which have their own APIs, aren't shown.
@@ -138,6 +139,50 @@ profile it uses the `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION
 (`DescribeTopic`, `ReadData`, `DescribeGroup`, …) and, for writes, the matching write actions.
 
 TLS uses the system's CA certificates, so neither needs `[tls]`.
+
+### Kerberos
+
+Kerberos (SASL/GSSAPI) works over `sasl_plaintext` and `sasl_ssl`. There is no username or password: the
+identity comes from a Kerberos ticket. Two ways to get one:
+
+```toml
+# 1. kaffy logs in from a keytab (it runs `kinit -k -t <keytab> <principal>` before connecting, then every 30 minutes)
+[profiles.corp]
+bootstrap_servers = "broker-1.corp.example:9094,broker-2.corp.example:9094"
+security_protocol = "sasl_ssl"
+sasl = { mechanism = "GSSAPI", principal = "kaffy@CORP.EXAMPLE", keytab = "~/.config/kaffy/kaffy.keytab" }
+tls = { ca_location = "/etc/ssl/certs/corp-ca.pem" }
+
+# 2. you log in yourself (`kinit you@CORP.EXAMPLE`) and kaffy uses the ticket
+[profiles.corp-ticket]
+bootstrap_servers = "broker-1.corp.example:9094"
+security_protocol = "sasl_ssl"
+sasl = { mechanism = "GSSAPI", service_name = "kafka" }   # service_name is optional; "kafka" is the default
+```
+
+- `principal` and `keytab` go together; leave both out to use your own ticket. `service_name` is the first part of
+  the brokers' principal (`kafka` in `kafka/broker-1.corp.example@CORP.EXAMPLE`).
+- A keytab login needs the `kinit` command (`krb5-user` on Debian and Ubuntu, `krb5-workstation` on Fedora; macOS
+  has one). It replaces the tickets in your default credential cache (`$KRB5CCNAME`), as any `kinit -k` does.
+  Without a keytab kaffy never runs `kinit`; it checks with `klist -s` that you have a ticket and tells you if not,
+  and says so again if the ticket runs out while kaffy is open (new tickets are picked up on the next connection).
+- Kerberos names hosts, so use the brokers' fully qualified names that match their principals in
+  `bootstrap_servers`, and make sure `krb5.conf` (or `$KRB5_CONFIG`) knows the realm.
+- If the broker rejects the ticket (wrong service name, host not in the KDC), kaffy shows librdkafka's generic
+  "broker transport failure" and keeps retrying. Check `klist`, `service_name` and the host names first.
+- Kerberos needs a build that has it. The release binaries do: on Linux they include Cyrus SASL and MIT krb5
+  statically, on macOS they use the system's libsasl2 and GSS. With `cargo install`, add `--features gssapi`
+  (links the system's libsasl2: install `libsasl2-dev` and, to run, `libsasl2-modules-gssapi-mit`, or the
+  equivalents; macOS needs nothing extra) or `--features gssapi-vendored` (builds Cyrus SASL and MIT krb5
+  from source; needs `bison`, `flex` and a C compiler that accepts `-std=gnu17`, set via `CFLAGS`). It is off by
+  default so that the default `cargo install` keeps needing nothing but `cmake`. A build without it explains
+  that when you open a Kerberos profile.
+
+Tested against an MIT Kerberos KDC (`dev/docker-compose.kerberos.yml`) and an Apache Kafka 3.9.1 broker with GSSAPI
+listeners, over both `sasl_plaintext` and `sasl_ssl`, with a keytab and with an existing ticket, listing topics,
+producing and reading a message, and the failure cases. Clients: macOS on Apple Silicon (system libsasl2 and GSS),
+the same build for Intel under Rosetta (connection only), and the static Linux arm64 build (vendored MIT krb5).
+Not tested: Active Directory or Heimdal KDCs, x86_64 Linux, tickets that run out while kaffy is open for hours.
 
 ### Showing only some topics and groups
 
@@ -355,7 +400,7 @@ Key presses and Kafka events become `Action`s; `AppState::update` applies them a
 (a Kafka command or a clipboard copy) for the app to carry out. Kafka I/O runs in background tasks behind channels,
 and the screen is redrawn at most ~30 times a second.
 
-## Local Kafka
+## Local Kafka and test stacks
 
 A single-node KRaft broker from Homebrew is enough for development:
 
@@ -387,6 +432,11 @@ docker compose -f dev/docker-compose.zookeeper.yml up -d --wait
 KAFFY_TEST_BOOTSTRAP=127.0.0.1:39082 cargo test -p kaffy-kafka --test local_broker -- --ignored
 KAFFY_TEST_BOOTSTRAP=127.0.0.1:39092 cargo test -p kaffy-kafka --test local_broker -- --ignored
 
+# Kerberos: a KDC and a broker with GSSAPI listeners (SASL_PLAINTEXT 39192, SASL_SSL 39193; realm KAFFY.TEST)
+docker compose -f dev/docker-compose.kerberos.yml up -d --build --wait
+export KRB5_CONFIG=$PWD/dev/kerberos/krb5.conf          # /etc/krb5.conf is never touched
+cargo test -p kaffy-kafka --features gssapi --test kerberos -- --ignored --test-threads=1
+
 # Schema Registry features: Kafka on 29092 and Confluent Schema Registry on 8081 in Docker
 docker compose -f dev/docker-compose.yml up -d --wait
 cargo test -p kaffy-schema --test real_registry -- --ignored
@@ -400,15 +450,15 @@ cargo test -p kaffy-kafka --test kafka_connect -- --ignored
 
 ## Releases
 
-`.github/workflows/ci.yml` runs formatting, clippy, unit tests and the broker tests (against a Kafka
-service container) on every push. Pushing a tag that matches the crate version releases it:
+`.github/workflows/ci.yml` runs formatting, clippy, unit tests and the broker tests (against a KRaft Kafka
+service container and ZooKeeper-mode Kafka 2.8 and 3.9 from `dev/docker-compose.zookeeper.yml`) on every push. Pushing a tag that matches the crate version releases it:
 
 ```sh
 git tag v0.4.0 && git push origin v0.4.0
 ```
 
 `.github/workflows/release.yml` then builds static Linux binaries for x86_64 and arm64 (musl, in an Alpine container) and
-macOS binaries for Apple Silicon and Intel, publishes the archives and checksums to the public
+macOS binaries for Apple Silicon and Intel, all with Kerberos support (`gssapi-vendored` on Linux, `gssapi` on macOS), publishes the archives and checksums to the public
 [folio](https://github.com/prasenjithiwale/folio) site (`FOLIO_DEPLOY_KEY`, a write deploy key on folio),
 writes `Formula/kaffy.rb` into [homebrew-tap](https://github.com/prasenjithiwale/homebrew-tap)
 (`HOMEBREW_TAP_DEPLOY_KEY`, generated by `scripts/homebrew-formula.sh`), and installs the result with the

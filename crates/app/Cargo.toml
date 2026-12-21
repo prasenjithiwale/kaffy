@@ -15,6 +15,11 @@ categories = ["command-line-utilities", "development-tools"]
 name = "kaffy"
 path = "src/main.rs"
 
+[features]
+# Kerberos (SASL/GSSAPI) support; see crates/kafka/Cargo.toml.
+gssapi = ["kaffy-kafka/gssapi"]
+gssapi-vendored = ["kaffy-kafka/gssapi-vendored"]
+
 [dependencies]
 kaffy-config.workspace = true
 kaffy-kafka.workspace = true

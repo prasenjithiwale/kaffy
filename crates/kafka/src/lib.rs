@@ -12,6 +12,7 @@ mod decoders;
 mod demo;
 mod group_offsets;
 mod groups;
+mod kerberos;
 mod msk_iam;
 mod replay;
 

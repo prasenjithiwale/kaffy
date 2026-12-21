@@ -11,6 +11,11 @@
 //! security_protocol = "sasl_ssl"
 //! sasl = { mechanism = "SCRAM-SHA-512", username = "svc-kaffy", password_env = "KAFFY_STAGING_PASSWORD" }
 //! tls = { ca_location = "/etc/ssl/staging-ca.pem" }
+//!
+//! [profiles.kerberos]
+//! bootstrap_servers = "broker-1.corp:9094"
+//! security_protocol = "sasl_ssl"
+//! sasl = { mechanism = "GSSAPI", principal = "kaffy@CORP.EXAMPLE", keytab = "~/kaffy.keytab" }
 //! ```
 
 use std::collections::BTreeMap;
@@ -257,9 +262,24 @@ impl SecurityProtocol {
 #[serde(deny_unknown_fields)]
 pub struct Sasl {
     pub mechanism: SaslMechanism,
-    pub username: String,
-    /// Name of the environment variable that holds the password.
-    pub password_env: String,
+    /// PLAIN and SCRAM only.
+    pub username: Option<String>,
+    /// Name of the environment variable that holds the password (PLAIN and SCRAM only).
+    pub password_env: Option<String>,
+    /// GSSAPI only: the client's Kerberos principal. Needed with a `keytab`.
+    pub principal: Option<String>,
+    /// GSSAPI only: a keytab to log in with (`kinit -k -t`). Without one, kaffy uses
+    /// the ticket you already have (`kinit` first, then start kaffy).
+    pub keytab: Option<PathBuf>,
+    /// GSSAPI only: the brokers' Kerberos service name; librdkafka's default is `kafka`.
+    pub service_name: Option<String>,
+}
+
+/// How kaffy gets Kerberos tickets from a keytab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KerberosLogin {
+    pub principal: String,
+    pub keytab: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -270,6 +290,9 @@ pub enum SaslMechanism {
     ScramSha256,
     #[serde(rename = "SCRAM-SHA-512")]
     ScramSha512,
+    /// Kerberos.
+    #[serde(rename = "GSSAPI")]
+    Gssapi,
 }
 
 impl SaslMechanism {
@@ -278,6 +301,7 @@ impl SaslMechanism {
             Self::Plain => "PLAIN",
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha512 => "SCRAM-SHA-512",
+            Self::Gssapi => "GSSAPI",
         }
     }
 }
@@ -328,6 +352,87 @@ pub struct ResolvedConnect {
 
 fn default_true() -> bool {
     true
+}
+
+/// `~/x` and `~` mean the home directory, as in a shell. Other paths are unchanged.
+fn expand_home(path: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => dirs::home_dir().map_or_else(|| path.to_owned(), |home| home.join(rest)),
+        Err(_) => path.to_owned(),
+    }
+}
+
+impl Sasl {
+    /// Checks that the fields fit the mechanism. Messages continue "profile `x`: ".
+    fn validate(&self) -> Result<(), String> {
+        let name = self.mechanism.as_librdkafka();
+        if self.mechanism != SaslMechanism::Gssapi {
+            if self.principal.is_some() || self.keytab.is_some() || self.service_name.is_some() {
+                return Err(format!(
+                    "sasl principal, keytab and service_name are only for mechanism = \"GSSAPI\", not {name}"
+                ));
+            }
+            if self.username.as_deref().is_none_or(|u| u.trim().is_empty())
+                || self
+                    .password_env
+                    .as_deref()
+                    .is_none_or(|v| v.trim().is_empty())
+            {
+                return Err(format!(
+                    "sasl mechanism {name} needs username and password_env"
+                ));
+            }
+            return Ok(());
+        }
+        if self.username.is_some() || self.password_env.is_some() {
+            return Err(
+                "sasl mechanism GSSAPI (Kerberos) takes no username or password_env: the identity \
+                 comes from your ticket (kinit) or from principal and keytab"
+                    .to_owned(),
+            );
+        }
+        match (&self.principal, &self.keytab) {
+            (Some(_), None) => {
+                return Err(
+                    "sasl principal is only used with a keytab; without one kaffy uses the \
+                    ticket you got with kinit, so remove it or add keytab"
+                        .to_owned(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err("sasl keytab needs a principal (the name to log in as)".to_owned());
+            }
+            _ => {}
+        }
+        // These end up as arguments to `kinit`, so keep them to plain words: no spaces or
+        // control characters, and nothing that kinit would read as an option.
+        if let Some(principal) = &self.principal {
+            if principal.is_empty()
+                || principal.starts_with('-')
+                || principal
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(format!(
+                    "sasl principal `{principal}` is not valid: use name@REALM, without spaces"
+                ));
+            }
+        }
+        if let Some(keytab) = &self.keytab {
+            let text = keytab.to_string_lossy();
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return Err("sasl keytab needs a file path".to_owned());
+            }
+        }
+        if let Some(service) = &self.service_name {
+            if service.is_empty() || service.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "sasl service_name `{service}` is not valid: use the brokers' service name, e.g. kafka"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -437,6 +542,9 @@ impl Profile {
                 _ => {}
             }
         }
+        if let Some(sasl) = &self.sasl {
+            sasl.validate().map_err(|message| invalid(&message))?;
+        }
         for mapping in &self.protobuf {
             if mapping.files.is_empty() || (mapping.value.is_none() && mapping.key.is_none()) {
                 return Err(invalid(&format!(
@@ -488,11 +596,23 @@ impl Profile {
         }
         if let Some(sasl) = &self.sasl {
             push("sasl.mechanism", sasl.mechanism.as_librdkafka().to_owned());
-            push("sasl.username", sasl.username.clone());
-            push("sasl.password", self.env_secret(&sasl.password_env)?);
+            if sasl.mechanism == SaslMechanism::Gssapi {
+                if let Some(service) = &sasl.service_name {
+                    push("sasl.kerberos.service.name", service.clone());
+                }
+                // kaffy runs kinit itself (see `Profile::kerberos_login`), without a shell
+                // and with its output captured. librdkafka's own refresh runs `kinit`
+                // through `sh -c` with these values substituted in, writes to the terminal
+                // and uses a keytab that most ticket-cache users don't have. 0 turns it off.
+                push("sasl.kerberos.min.time.before.relogin", "0".to_owned());
+            } else {
+                push("sasl.username", sasl.username.clone().unwrap_or_default());
+                let var = sasl.password_env.as_deref().unwrap_or_default();
+                push("sasl.password", self.env_secret(var)?);
+            }
         }
         if let Some(tls) = &self.tls {
-            let path = |p: &PathBuf| p.to_string_lossy().into_owned();
+            let path = |p: &PathBuf| expand_home(p).to_string_lossy().into_owned();
             if let Some(ca) = &tls.ca_location {
                 push("ssl.ca.location", path(ca));
             }
@@ -510,6 +630,26 @@ impl Profile {
             push(key, value.clone());
         }
         Ok(props)
+    }
+
+    /// The keytab login to run before connecting, for a GSSAPI profile that has a
+    /// keytab. `None` means: use the ticket the user already has.
+    pub fn kerberos_login(&self) -> Option<KerberosLogin> {
+        let sasl = self.sasl.as_ref()?;
+        if sasl.mechanism != SaslMechanism::Gssapi {
+            return None;
+        }
+        Some(KerberosLogin {
+            principal: sasl.principal.clone()?,
+            keytab: expand_home(sasl.keytab.as_ref()?),
+        })
+    }
+
+    /// Whether the profile authenticates with Kerberos.
+    pub fn uses_gssapi(&self) -> bool {
+        self.sasl
+            .as_ref()
+            .is_some_and(|s| s.mechanism == SaslMechanism::Gssapi)
     }
 
     /// The Schema Registry settings with the password read from the environment.
@@ -690,10 +830,181 @@ security_protocol = "sasl_plaintext"
         ));
     }
 
+    fn kerberos_profile(sasl: &str) -> Profile {
+        let toml = format!(
+            "[profiles.k]\nbootstrap_servers = \"b:9094\"\nsecurity_protocol = \"sasl_ssl\"\nsasl = {sasl}\n"
+        );
+        Config::from_toml_str(&toml)
+            .unwrap()
+            .profiles
+            .remove("k")
+            .unwrap()
+    }
+
+    /// The message of the error `validate` returns, or a panic if the profile is valid.
+    fn invalid_message(profile: &Profile) -> String {
+        match profile.validate() {
+            Err(ConfigError::Invalid { message, .. }) => message,
+            other => panic!("expected an invalid profile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kerberos_with_a_ticket_cache() {
+        let profile = kerberos_profile(r#"{ mechanism = "GSSAPI", service_name = "kafka-prod" }"#);
+        profile.validate().unwrap();
+        assert!(profile.uses_gssapi());
+        assert_eq!(
+            profile.kerberos_login(),
+            None,
+            "no keytab: use the user's ticket"
+        );
+        let props = profile.librdkafka_properties().unwrap();
+        assert_eq!(get(&props, "sasl.mechanism"), Some("GSSAPI"));
+        assert_eq!(
+            get(&props, "sasl.kerberos.service.name"),
+            Some("kafka-prod")
+        );
+        assert_eq!(
+            get(&props, "sasl.kerberos.min.time.before.relogin"),
+            Some("0")
+        );
+        assert_eq!(get(&props, "sasl.username"), None);
+        assert_eq!(get(&props, "sasl.password"), None);
+        assert_eq!(get(&props, "sasl.kerberos.kinit.cmd"), None);
+    }
+
+    #[test]
+    fn kerberos_with_a_keytab() {
+        let profile = kerberos_profile(
+            r#"{ mechanism = "GSSAPI", principal = "kaffy@CORP.EXAMPLE", keytab = "/etc/kaffy.keytab" }"#,
+        );
+        profile.validate().unwrap();
+        assert_eq!(
+            profile.kerberos_login(),
+            Some(KerberosLogin {
+                principal: "kaffy@CORP.EXAMPLE".to_owned(),
+                keytab: PathBuf::from("/etc/kaffy.keytab"),
+            })
+        );
+        let props = profile.librdkafka_properties().unwrap();
+        // librdkafka's shell-based kinit refresh stays off whatever the keytab says.
+        assert_eq!(
+            get(&props, "sasl.kerberos.min.time.before.relogin"),
+            Some("0")
+        );
+        assert_eq!(
+            get(&props, "sasl.kerberos.service.name"),
+            None,
+            "librdkafka defaults to kafka"
+        );
+    }
+
+    #[test]
+    fn kerberos_keytab_paths_expand_the_home_directory() {
+        let profile = kerberos_profile(
+            r#"{ mechanism = "GSSAPI", principal = "kaffy@R", keytab = "~/kaffy.keytab" }"#,
+        );
+        let Some(home) = dirs::home_dir() else { return };
+        assert_eq!(
+            profile.kerberos_login().unwrap().keytab,
+            home.join("kaffy.keytab")
+        );
+        let tls = Config::from_toml_str(
+            "[profiles.t]\nbootstrap_servers = \"b\"\nsecurity_protocol = \"ssl\"\ntls = { ca_location = \"~/ca.pem\" }\n",
+        )
+        .unwrap();
+        let props = tls.profile(None).unwrap().librdkafka_properties().unwrap();
+        assert_eq!(
+            get(&props, "ssl.ca.location").map(PathBuf::from),
+            Some(home.join("ca.pem"))
+        );
+    }
+
+    #[test]
+    fn kerberos_rejects_inconsistent_fields() {
+        let cases = [
+            (
+                r#"{ mechanism = "GSSAPI", username = "u", password_env = "P" }"#,
+                "takes no username or password_env",
+            ),
+            (
+                r#"{ mechanism = "GSSAPI", username = "u" }"#,
+                "takes no username",
+            ),
+            (
+                r#"{ mechanism = "GSSAPI", keytab = "/k.keytab" }"#,
+                "keytab needs a principal",
+            ),
+            (
+                r#"{ mechanism = "GSSAPI", principal = "kaffy@R" }"#,
+                "principal is only used with a keytab",
+            ),
+            (
+                r#"{ mechanism = "GSSAPI", principal = "kaffy@R; rm -rf ~", keytab = "/k" }"#,
+                "principal `kaffy@R; rm -rf ~` is not valid",
+            ),
+            (
+                r#"{ mechanism = "GSSAPI", principal = "-n", keytab = "/k" }"#,
+                "is not valid",
+            ),
+            (
+                r#"{ mechanism = "GSSAPI", service_name = "kaf ka" }"#,
+                "service_name `kaf ka` is not valid",
+            ),
+            (
+                r#"{ mechanism = "PLAIN", username = "u", password_env = "P", keytab = "/k" }"#,
+                "only for mechanism = \"GSSAPI\", not PLAIN",
+            ),
+            (
+                r#"{ mechanism = "SCRAM-SHA-256", username = "u", password_env = "P", service_name = "kafka" }"#,
+                "only for mechanism = \"GSSAPI\", not SCRAM-SHA-256",
+            ),
+            (
+                r#"{ mechanism = "PLAIN", username = "u" }"#,
+                "PLAIN needs username and password_env",
+            ),
+            (
+                r#"{ mechanism = "SCRAM-SHA-512" }"#,
+                "SCRAM-SHA-512 needs username and password_env",
+            ),
+        ];
+        for (sasl, expected) in cases {
+            let message = invalid_message(&kerberos_profile(sasl));
+            assert!(message.contains(expected), "{sasl}: {message}");
+        }
+        let plaintext = Config::from_toml_str(
+            "[profiles.k]\nbootstrap_servers = \"b\"\nsasl = { mechanism = \"GSSAPI\" }\n",
+        )
+        .unwrap();
+        assert!(
+            plaintext.profile(None).unwrap().validate().is_err(),
+            "needs sasl_*"
+        );
+    }
+
+    #[test]
+    fn existing_sasl_profiles_are_unchanged() {
+        let config = Config::from_toml_str(SAMPLE).unwrap();
+        let staging = config.profile(Some("staging")).unwrap();
+        staging.validate().unwrap();
+        assert!(!staging.uses_gssapi());
+        assert_eq!(staging.kerberos_login(), None);
+        // SAFETY: set before use here; other tests use their own variable names.
+        unsafe { std::env::set_var("KAFFY_TEST_STAGING_PW_COMPAT", "pw") };
+        let compat = kerberos_profile(
+            r#"{ mechanism = "PLAIN", username = "u", password_env = "KAFFY_TEST_STAGING_PW_COMPAT" }"#,
+        );
+        let props = compat.librdkafka_properties().unwrap();
+        assert_eq!(get(&props, "sasl.username"), Some("u"));
+        assert_eq!(get(&props, "sasl.password"), Some("pw"));
+        assert_eq!(get(&props, "sasl.kerberos.min.time.before.relogin"), None);
+    }
+
     #[test]
     fn example_config_is_valid() {
         let config = Config::from_toml_str(include_str!("../../../config.example.toml")).unwrap();
-        assert_eq!(config.profiles.len(), 5);
+        assert_eq!(config.profiles.len(), 7);
         for profile in config.profiles.values() {
             profile.validate().unwrap();
         }

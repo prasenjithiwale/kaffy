@@ -9,6 +9,12 @@ description = "Kafka client worker and demo cluster for kaffy, a terminal UI for
 homepage.workspace = true
 documentation = "https://github.com/prasenjithiwale/kaffy"
 
+[features]
+# Kerberos (SASL/GSSAPI). Both link Cyrus SASL; `gssapi` uses the system's copy
+# (libsasl2 and its GSSAPI plugin), `gssapi-vendored` builds a static one.
+gssapi = ["rdkafka/gssapi"]
+gssapi-vendored = ["gssapi", "rdkafka/gssapi-vendored"]
+
 [dependencies]
 kaffy-config.workspace = true
 kaffy-schema.workspace = true

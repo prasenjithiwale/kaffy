@@ -20,6 +20,7 @@ use crate::admin::{self, Admin};
 use crate::connect::ConnectClient;
 use crate::decoders::Decoders;
 use crate::groups::Groups;
+use crate::kerberos;
 use crate::msk_iam::Auth;
 use crate::replay;
 use crate::{
@@ -34,6 +35,14 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fails fast on configuration problems (missing secrets, unknown librdkafka
 /// properties). Connection errors arrive later as [`Event::Error`].
 pub fn spawn(profile: &Profile) -> Result<Worker, Error> {
+    kerberos::check_supported(profile)?;
+    let kerberos_login = profile.kerberos_login();
+    if let Some(login) = &kerberos_login {
+        // Before any client exists, so the first connection already has a ticket.
+        kerberos::login(login).map_err(Error::Auth)?;
+    } else {
+        kerberos::require_ticket(profile)?;
+    }
     let mut base = ClientConfig::new();
     base.set("client.id", "kaffy");
     for (key, value) in profile.librdkafka_properties()? {
@@ -76,6 +85,15 @@ pub fn spawn(profile: &Profile) -> Result<Worker, Error> {
         read_only: profile.read_only,
         events: event_tx,
     };
+    match kerberos_login {
+        Some(login) => {
+            tokio::spawn(kerberos::keep_logged_in(login, ctx.events.clone()));
+        }
+        None if kerberos::uses_ticket_cache(profile) => {
+            tokio::spawn(kerberos::watch_ticket(ctx.events.clone()));
+        }
+        None => {}
+    }
     tokio::spawn(run(ctx, command_rx));
     Ok(Worker {
         commands: command_tx,

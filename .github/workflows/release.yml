@@ -64,6 +64,8 @@ jobs:
         run: |
           scripts/third-party-licenses.sh > THIRD-PARTY-LICENSES.txt
           grep -q '^librdkafka' THIRD-PARTY-LICENSES.txt
+          grep -q '^Cyrus SASL' THIRD-PARTY-LICENSES.txt
+          grep -q '^MIT Kerberos' THIRD-PARTY-LICENSES.txt
           grep -q '^Rust crates' THIRD-PARTY-LICENSES.txt
           wc -c THIRD-PARTY-LICENSES.txt
       - uses: actions/upload-artifact@v4
@@ -80,18 +82,27 @@ jobs:
           # Static (musl) so one binary runs on any Linux, Alpine included; arm64 builds natively on the arm runner.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
+            features: gssapi-vendored
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+            features: gssapi-vendored
           - target: aarch64-apple-darwin
             os: macos-15
+            features: gssapi
           # Cross-compiled on the Apple Silicon runner.
           - target: x86_64-apple-darwin
             os: macos-15
+            features: gssapi
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       TARGET: ${{ matrix.target }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # Kerberos (SASL/GSSAPI) in every release binary. Linux: Cyrus SASL and MIT krb5 are built
+      # from source and linked in statically (`gssapi-vendored`). macOS: the system's own libsasl2
+      # in /usr/lib, which loads Apple's GSSAPI plugin (`gssapi`); statically linking MIT krb5
+      # there would not see the tickets that macOS's own kinit stores.
+      FEATURES: ${{ matrix.features }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,10 +112,11 @@ jobs:
         if: runner.os == 'Linux'
         # Alpine's Rust links musl statically. librdkafka includes <curl/curl.h> even
         # though it never links curl, hence curl-dev; zlib-static for the static link.
+        # bison, flex and m4 build MIT krb5; its old C code needs -std=gnu17 on Alpine's newer gcc.
         run: |
-          docker run --rm -v "$PWD":/src -w /src -e TARGET rust:1-alpine sh -euc '
-            apk add --no-cache -q build-base cmake perl linux-headers curl-dev zlib-static
-            cargo build --release --locked -p kaffy --target "$TARGET"
+          docker run --rm -v "$PWD":/src -w /src -e TARGET -e FEATURES -e CFLAGS=-std=gnu17 rust:1-alpine sh -euc '
+            apk add --no-cache -q build-base cmake perl linux-headers curl-dev zlib-static bison flex m4
+            cargo build --release --locked -p kaffy --features "$FEATURES" --target "$TARGET"
           '
           sudo chown -R "$(id -u):$(id -g)" target
 
@@ -118,7 +130,12 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build (macOS)
         if: runner.os == 'macOS'
-        run: cargo build --release --locked -p kaffy --target "$TARGET"
+        # sasl2-sys can't look up libsasl2 in the dyld cache or the SDK by itself when
+        # cross-compiling, so say where the header is and that the library is a system dylib.
+        run: |
+          export SASL2_STATIC=0 SASL2_LIB_DIR=/usr/lib
+          export SASL2_INCLUDE_DIR="$(xcrun --sdk macosx --show-sdk-path)/usr/include"
+          cargo build --release --locked -p kaffy --features "$FEATURES" --target "$TARGET"
 
       - name: Check the binary
         run: |

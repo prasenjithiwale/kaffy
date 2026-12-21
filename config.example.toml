@@ -51,6 +51,22 @@ bootstrap_servers = "b-1.mycluster.abc123.c2.kafka.eu-west-1.amazonaws.com:9098"
 security_protocol = "sasl_ssl"
 aws_msk_iam = { region = "eu-west-1", profile = "msk-dev" }
 
+# Kerberos (SASL/GSSAPI). Needs a kaffy build with Kerberos support (see the README). With a keytab
+# kaffy logs in itself, using `kinit` (run `kinit -k -t` yourself to check it works). Without
+# `principal` and `keytab`, kaffy uses the ticket you already have: run `kinit user@REALM` first.
+# `service_name` is the brokers' Kerberos service name (default "kafka"). No username or password.
+[profiles.kerberos]
+bootstrap_servers = "broker-1.corp.example:9094,broker-2.corp.example:9094"
+security_protocol = "sasl_ssl"           # or sasl_plaintext
+sasl = { mechanism = "GSSAPI", principal = "kaffy@CORP.EXAMPLE", keytab = "~/.config/kaffy/kaffy.keytab" }
+tls = { ca_location = "/etc/ssl/certs/corp-ca.pem" }
+
+# The same with the ticket from `kinit`, and brokers whose principals are kafka-prod/<host>@REALM.
+[profiles.kerberos-ticket]
+bootstrap_servers = "broker-1.corp.example:9094"
+security_protocol = "sasl_ssl"
+sasl = { mechanism = "GSSAPI", service_name = "kafka-prod" }
+
 # Any librdkafka property can be set directly and overrides the settings above.
 [profiles.prod-mtls.librdkafka]
 "socket.timeout.ms" = "10000"
