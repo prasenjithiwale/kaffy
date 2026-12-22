@@ -790,16 +790,25 @@ async fn topic_create_config_truncate_delete() {
             .contains("already exists")
     );
 
+    // A broker can answer DescribeConfigs for a topic it has only just created
+    // before it has the topic's configs, with no entries at all: ask again.
     let describe = async |worker: &mut Worker| {
-        worker
-            .commands
-            .send(Command::DescribeTopicConfig(name.clone()))
-            .unwrap();
-        expect(worker, |e| match e {
-            Event::TopicConfig { entries, .. } => Some(entries),
-            _ => None,
-        })
-        .await
+        for _ in 0..25 {
+            worker
+                .commands
+                .send(Command::DescribeTopicConfig(name.clone()))
+                .unwrap();
+            let entries = expect(worker, |e| match e {
+                Event::TopicConfig { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .await;
+            if !entries.is_empty() {
+                return entries;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("the broker never described {name}'s config");
     };
     let entries = describe(&mut worker).await;
     assert_eq!(
